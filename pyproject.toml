@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "strategy-research-copilot-2"
+version = "0.1.0"
+description = "Prompt-driven orchestrator for company strategy research using Claude CLI."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "Biyachuev" },
+]
+dependencies = []
+
+[project.optional-dependencies]
+ddg = [
+  "duckduckgo-search",
+  "trafilatura",
+  "requests",
+]
+conversion = [
+  "pypandoc",
+]
+dev = [
+  "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

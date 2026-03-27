@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.python-version
+.DS_Store
+.coverage
+_perf/
+TODO_PUBLISH.md
+
+.venv/
+venv/
+env/
+
+.claude/
+.vscode/
+
+_processing/
+Analytics/
+Materials/
+Strategy *.md
+Org Structure *.md
+
+📋 Analytics/
+📚 Materials/
+🧭 Strategy *.md
+👥 Org Structure *.md
+
+Runs/
+research_ir_materials/*/pdf/
+research_ir_materials/*/md/

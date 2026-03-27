@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""
+Strategy Research CoPilot 2.0 — Orchestrator
+
+Prompt-driven company strategy research pipeline using Claude CLI.
+
+This standalone v2 project keeps orchestration, resume, and file handling in
+Python while delegating stage logic to editable prompt templates.
+"""
+
+import argparse
+import json
+import logging
+import shutil
+import sys
+import time
+from pathlib import Path
+
+from core_support import (
+    CHUNK_SIZE,
+    CLAUDE_TIMEOUT,
+    DOWNLOAD_THREADS,
+    FUTURE_TIMEOUT,
+    HTTP_MAX_BYTES,
+    MAX_ARTICLES,
+    MAX_CONTEXT_CHARS,
+    RESEARCH_THREADS,
+    SEARCH_RESULTS_PER_QUERY,
+    DIR_IR_RESEARCH,
+    DIR_MATERIALS,
+    DIR_PEOPLE,
+    DIR_PROCESSING,
+    _RED,
+    _RESET,
+    collect_materials,
+    _detect_pdf_converter,
+    convert_documents,
+    find_convertible_files,
+    get_completed_stages,
+    save_completed_stage,
+    validate_stage_1_output,
+    validate_stage_4_profile,
+    validate_stage_4_selection,
+)
+from stages import (
+    run_research_substage,
+    stage_1_scan_and_queries,
+    stage_2_claude_web_search,
+    stage_2_ddg_search,
+    stage_3_org_structure,
+    stage_4_people_profiles,
+    stage_5_facts_and_figures,
+    stage_6_generate_strategy,
+    stage_7_confidence,
+)
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Strategy Research CoPilot 2.0 — company strategy research via "
+            "Play to Win using Claude CLI"
+        )
+    )
+    parser.add_argument("company", help="Company or division name")
+    parser.add_argument(
+        "--workdir",
+        type=Path,
+        default=None,
+        help="Working folder for outputs and local source materials (default: Runs/{company})",
+    )
+    parser.add_argument(
+        "--parent-company",
+        default=None,
+        help="Parent company name when analyzing a division or business unit",
+    )
+    parser.add_argument(
+        "--skip-search",
+        action="store_true",
+        help="Skip Stage 2 web research and work only with local/converted materials",
+    )
+    parser.add_argument(
+        "--from-stage",
+        type=int,
+        default=0,
+        help="Resume from analytical stage N (1-6); Stage 0 conversion still runs first",
+    )
+    parser.add_argument(
+        "--max-articles",
+        type=int,
+        default=MAX_ARTICLES,
+        help=f"Maximum number of saved web research articles in DDG mode (default: {MAX_ARTICLES})",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Override Claude model for all stages; otherwise quality-mode defaults are used",
+    )
+    parser.add_argument(
+        "--quality",
+        choices=["optimal", "high"],
+        default="optimal",
+        help="Quality mode: optimal (faster, Sonnet-heavy) or high (Opus on key synthesis stages)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=CLAUDE_TIMEOUT,
+        help=f"Timeout per Claude call in seconds (default: {CLAUDE_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--context",
+        default=None,
+        help="Additional scope or exclusions for the analysis",
+    )
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="Delete the _processing directory after a successful run",
+    )
+    parser.add_argument(
+        "--search-engine",
+        choices=["claude", "ddg"],
+        default=None,
+        help="Web research engine: auto by quality (optimal -> ddg, high -> claude), or set explicitly",
+    )
+    parser.add_argument(
+        "--enable-stage-4",
+        action="store_true",
+        help="Enable Stage 4 executive profiles; disabled by default due to privacy sensitivity",
+    )
+    parser.add_argument(
+        "--auto-delete-profiles",
+        action="store_true",
+        help="Automatically delete saved Stage 4 executive profile files after the pipeline completes; downstream outputs may still contain personal data",
+    )
+    parser.add_argument(
+        "--language",
+        choices=["en", "ru"],
+        default="en",
+        help="Output document language: en (default) or ru",
+    )
+    parser.add_argument(
+        "--pdf-converter",
+        type=Path,
+        default=None,
+        help="Path to pdf_to_md_claude.py for Stage 0 PDF conversion (auto-detected if omitted)",
+    )
+    parser.add_argument(
+        "--research-dir",
+        type=Path,
+        default=None,
+        help="Path to IR materials directory (default: {workdir}/Materials/IR Research)",
+    )
+    parser.add_argument(
+        "--research-companies",
+        nargs="*",
+        default=None,
+        help="Filter: process only these company subdirectories in --research-dir",
+    )
+    parser.add_argument(
+        "--research-only",
+        action="store_true",
+        help="Run only the Research substage (R0-R4) without the main analytical pipeline",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable DEBUG logs in the console as well as processing.log",
+    )
+    parser.add_argument(
+        "--max-context-chars",
+        type=int,
+        default=MAX_CONTEXT_CHARS,
+        help=f"Maximum estimated markdown size before two-pass synthesis (default: {MAX_CONTEXT_CHARS})",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=CHUNK_SIZE,
+        help=f"Maximum estimated markdown size per chunk in two-pass synthesis (default: {CHUNK_SIZE})",
+    )
+    parser.add_argument(
+        "--research-workers",
+        type=int,
+        default=RESEARCH_THREADS,
+        help=f"Parallel workers for Claude theme research (default: {RESEARCH_THREADS})",
+    )
+    parser.add_argument(
+        "--download-workers",
+        type=int,
+        default=DOWNLOAD_THREADS,
+        help=f"Parallel workers for DDG search and downloads (default: {DOWNLOAD_THREADS})",
+    )
+    parser.add_argument(
+        "--future-timeout",
+        type=int,
+        default=FUTURE_TIMEOUT,
+        help=f"Per-future timeout for parallel search/research tasks in seconds (default: {FUTURE_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--http-max-bytes",
+        type=int,
+        default=HTTP_MAX_BYTES,
+        help=f"Maximum bytes to read from a fetched web page (default: {HTTP_MAX_BYTES})",
+    )
+
+    args = parser.parse_args()
+    for field in (
+        "timeout",
+        "max_articles",
+        "max_context_chars",
+        "chunk_size",
+        "research_workers",
+        "download_workers",
+        "future_timeout",
+        "http_max_bytes",
+    ):
+        if getattr(args, field) <= 0:
+            parser.error(f"--{field.replace('_', '-')} must be > 0")
+    _user_chose_search = args.search_engine is not None
+    if args.search_engine is None:
+        args.search_engine = "claude" if args.quality == "high" else "ddg"
+    # Flag for later warning when user explicitly pairs optimal+claude.
+    args._warn_optimal_claude = (
+        _user_chose_search
+        and args.quality == "optimal"
+        and args.search_engine == "claude"
+    )
+
+    # Default workdir: Runs/{company}/ relative to project root
+    script_dir = Path(__file__).parent
+    if args.workdir is None:
+        args.workdir = script_dir / "Runs" / args.company
+    else:
+        args.workdir = args.workdir.resolve()
+    args.processing_dir = args.workdir / DIR_PROCESSING
+    args.search_results_per_query = SEARCH_RESULTS_PER_QUERY
+    if args.pdf_converter is None:
+        args.pdf_converter = _detect_pdf_converter()
+    else:
+        args.pdf_converter = args.pdf_converter.resolve()
+
+    # Default research_dir: inside the working directory
+    if args.research_dir is None:
+        args.research_dir = args.workdir / DIR_MATERIALS / DIR_IR_RESEARCH
+    else:
+        args.research_dir = args.research_dir.resolve()
+    return args
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    args = parse_args()
+
+    # Setup logging
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("strategy_copilot2")
+    logger.setLevel(logging.DEBUG)
+    logger.handlers.clear()
+    logger.propagate = False
+    ch = logging.StreamHandler(sys.stdout)
+    ch.setLevel(logging.DEBUG if args.debug else logging.INFO)
+    ch.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s: %(message)s", datefmt="%y-%m-%d %H:%M"))
+    logger.addHandler(ch)
+    if not args.clean:
+        log_file = args.processing_dir / "processing.log"
+        fh = logging.FileHandler(log_file, encoding="utf-8")
+        fh.setLevel(logging.DEBUG)
+        fh.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s: %(message)s", datefmt="%y-%m-%d %H:%M"))
+        logger.addHandler(fh)
+
+    # Print banner
+    print(f"\n{_RED}REPORT LANGUAGE: {args.language.upper()}{_RESET}\n")
+
+    logger.info("=" * 60)
+    logger.info("Strategy Research CoPilot 2.0 (Orchestrator)")
+    logger.info(f"Company:      {args.company}")
+    if args.parent_company:
+        logger.info(f"Parent:       {args.parent_company}")
+    logger.info(f"Working dir:  {args.workdir}")
+    logger.info(f"Quality:      {args.quality}")
+    logger.info(f"Search:       {'off' if args.skip_search else args.search_engine}")
+    logger.info(f"PDF convert:  {args.pdf_converter if args.pdf_converter else 'off/auto-not-found'}")
+    logger.info(f"Stage 4:      {'enabled' if args.enable_stage_4 else 'disabled'}")
+    logger.info(f"Research dir: {args.research_dir}")
+    if args.research_companies:
+        logger.info(f"Research cos: {', '.join(args.research_companies)}")
+    if args.research_only:
+        logger.info("Mode:         research-only")
+    logger.info(f"Language:     {args.language}")
+    if getattr(args, "_warn_optimal_claude", False):
+        logger.warning(
+            "NOTE: quality=optimal + search=claude is non-standard. "
+            "Claude WebSearch saves raw Originals that inflate the analytical corpus. "
+            "Consider using --search-engine ddg (default for optimal) for faster runs."
+        )
+    logger.info("=" * 60)
+
+    # Find prompts directory
+    script_dir = Path(__file__).parent
+    prompts_dir = script_dir / "prompts"
+    if not prompts_dir.exists():
+        logger.error(f"Prompts directory not found: {prompts_dir}")
+        sys.exit(1)
+
+    completed = get_completed_stages(args.processing_dir)
+    from_stage = args.from_stage
+    t_total = time.time()
+
+    # Stage 0 / pre-stage
+    convert_documents(args, logger)
+
+    # Research substage (R0–R4)
+    args.research_dir.mkdir(parents=True, exist_ok=True)
+    run_research_substage(args, logger, prompts_dir)
+    if args.research_only:
+        elapsed = time.time() - t_total
+        logger.info("=" * 60)
+        logger.info(f"Research-only mode done. Total time: {elapsed / 60:.1f} min")
+        logger.info("=" * 60)
+        return
+
+    # Stage 1
+    queries: list[str] | None = [] if args.skip_search else None
+    if from_stage <= 1 and 1 not in completed:
+        queries = stage_1_scan_and_queries(args, logger, prompts_dir)
+        if queries is not None:
+            save_completed_stage(1, args.processing_dir)
+        else:
+            logger.error("Stage 1 failed")
+            sys.exit(1)
+    elif not args.skip_search:
+        queries_path = args.processing_dir / "stage_1_queries.json"
+        if queries_path.exists():
+            loaded = json.loads(queries_path.read_text(encoding="utf-8"))
+            queries = [q for q in loaded if isinstance(q, str)] if isinstance(loaded, list) else None
+            logger.info(f"Stage 1 skipped, loaded {len(queries) if queries else 0} queries")
+        else:
+            logger.warning("Stage 1 is marked complete but stage_1_queries.json is missing")
+
+    # Stage 2
+    if from_stage <= 2 and 2 not in completed:
+        if not args.skip_search and not queries:
+            logger.warning("Stage 2 requires Stage 1 queries; rerunning Stage 1")
+            queries = stage_1_scan_and_queries(args, logger, prompts_dir)
+            if queries is not None:
+                save_completed_stage(1, args.processing_dir)
+            else:
+                logger.error("Stage 1 rerun failed")
+                sys.exit(1)
+        if args.search_engine == "claude":
+            result = stage_2_claude_web_search(queries, args, logger, prompts_dir)
+        else:
+            result = stage_2_ddg_search(queries, args, logger, prompts_dir)
+        if result is not None:
+            save_completed_stage(2, args.processing_dir)
+        else:
+            logger.error("Stage 2 failed")
+            sys.exit(1)
+    else:
+        logger.info("Stage 2 skipped")
+
+    # Stage 3
+    if from_stage <= 3 and 3 not in completed:
+        result = stage_3_org_structure(args, logger, prompts_dir)
+        if result:
+            save_completed_stage(3, args.processing_dir)
+        else:
+            logger.error("Stage 3 failed")
+            sys.exit(1)
+    else:
+        logger.info("Stage 3 skipped")
+
+    # Stage 4
+    if not args.enable_stage_4:
+        logger.info("Stage 4 skipped (use --enable-stage-4 to enable)")
+    elif from_stage <= 4 and 4 not in completed:
+        result = stage_4_people_profiles(args, logger, prompts_dir)
+        if result is not None:
+            save_completed_stage(4, args.processing_dir)
+        else:
+            logger.error("Stage 4 failed")
+            sys.exit(1)
+    else:
+        logger.info("Stage 4 skipped")
+
+    # Stage 5
+    if from_stage <= 5 and 5 not in completed:
+        result = stage_5_facts_and_figures(args, logger, prompts_dir)
+        if result:
+            save_completed_stage(5, args.processing_dir)
+        else:
+            logger.error("Stage 5 failed")
+            sys.exit(1)
+    else:
+        logger.info("Stage 5 skipped")
+
+    # Stage 6
+    if from_stage <= 6 and 6 not in completed:
+        result = stage_6_generate_strategy(args, logger, prompts_dir)
+        if result:
+            save_completed_stage(6, args.processing_dir)
+        else:
+            logger.error("Stage 6 failed")
+            sys.exit(1)
+    else:
+        logger.info("Stage 6 skipped")
+
+    # Stage 7: Confidence scoring (deterministic, no Claude calls)
+    stage_7_confidence(args, logger)
+
+    # Cleanup: auto-delete Stage 4 profiles if requested (privacy retention control)
+    if args.auto_delete_profiles:
+        people_dir = args.workdir / DIR_MATERIALS / DIR_PEOPLE
+        if people_dir.exists():
+            shutil.rmtree(people_dir)
+            logger.info(f"Stage 4 profiles deleted (--auto-delete-profiles): {people_dir}")
+
+    # Cleanup: intermediate files
+    if args.clean and args.processing_dir.exists():
+        shutil.rmtree(args.processing_dir)
+        logger.info(f"Intermediate files deleted: {args.processing_dir}")
+
+    elapsed = time.time() - t_total
+    logger.info("=" * 60)
+    logger.info(f"Done! Total time: {elapsed / 60:.1f} min")
+    logger.info("=" * 60)
+
+
+if __name__ == "__main__":
+    main()

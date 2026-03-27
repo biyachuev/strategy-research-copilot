@@ -1,0 +1,20 @@
+# Strategy Research CoPilot 2.0 - Requirements
+
+# Base requirements (always needed)
+# None - uses Claude CLI exclusively
+
+# Optional: DuckDuckGo search mode (--search-engine ddg)
+# Install only if you need DDG mode instead of Claude WebSearch
+# Use ddgs (>=0.3) — the successor to duckduckgo-search>=6.0.
+# core_support.py tries `ddgs` first, then falls back to `duckduckgo_search`.
+ddgs>=0.3
+trafilatura>=1.6
+requests>=2.28
+
+# Optional: DOCX conversion in Stage 0
+# Also requires the pandoc binary to be installed separately
+pypandoc
+
+# Usage:
+#   pip install -r requirements.txt           # For DDG mode
+#   # or skip this file entirely              # For Claude WebSearch mode only

@@ -1,0 +1,1423 @@
+#!/usr/bin/env python3
+"""
+Stage implementations for Strategy Research CoPilot 2.0.
+"""
+
+import json
+import logging
+import re
+import time
+from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+import shutil
+from urllib.parse import unquote, urlparse
+
+from core_support import (
+    ARTICLE_PROMPT_TEXT_LIMIT,
+    HYPOTHESIS_DISCLAIMER,
+    CHUNK_SIZE,
+    DDGS,
+    DIR_ANALYTICS,
+    DIR_ARTICLES,
+    DIR_IR_RESEARCH,
+    DIR_MATERIALS,
+    DIR_ORIGINALS,
+    DIR_PEOPLE,
+    MAX_CONTEXT_CHARS,
+    _build_search_mode_instruction,
+    _detect_pdf_converter,
+    _qp,
+    call_claude,
+    call_claude_with_files,
+    chunk_file_list,
+    chunk_text_blocks,
+    collect_materials,
+    context_block,
+    _extract_domain,
+    _is_md_content_valid,
+    _load_sources,
+    _get_official_domains,
+    convert_pdf_pages,
+    format_confidence_report,
+    parse_strategy_citations,
+    score_confidence,
+    download_pdf,
+    record_source,
+    remap_source_local_paths,
+    estimate_text_size,
+    extract_json_from_response,
+    fetch_url_text,
+    file_summaries,
+    lang_suffix,
+    lang_suffix_preserve_headings,
+    load_prompt,
+    requests,
+    sanitize_filename,
+    save_original_pages,
+    trafilatura,
+    truncate_text_for_prompt,
+    unique_output_path,
+    validate_markdown_artifact,
+    validate_citation_artifact,
+    validate_stage_1_output,
+    validate_stage_4_profile,
+    validate_stage_4_selection,
+    STAGE_4_PROFILE_MIN_CHARS,
+    normalize_page_range,
+)
+
+
+# ── Research Substage (R0–R4) ─────────────────────────────────────────────
+
+_R0_DOCUMENT_TYPES = {"annual_report", "presentation", "press_release", "strategic_doc"}
+_R1_R2_DOCUMENT_TYPES = _R0_DOCUMENT_TYPES | {"other"}
+
+
+def stage_r0_discover_ir(
+    company: str,
+    company_dir: Path,
+    args: Namespace,
+    logger: logging.Logger,
+    prompts_dir: Path,
+) -> list[Path]:
+    """Use Claude + WebSearch to find and download IR materials (Stage R0)."""
+    pdf_dir = company_dir / "pdf"
+    pdf_dir.mkdir(parents=True, exist_ok=True)
+
+    # Index PDFs already present in workdir root (exact filename match)
+    workdir_pdfs: dict[str, Path] = {}
+    if hasattr(args, "workdir") and args.workdir:
+        for p in args.workdir.glob("*.pdf"):
+            workdir_pdfs[p.name] = p
+
+    template = load_prompt("research_discover_ir", prompts_dir)
+    context = context_block(args)
+    lang_instr = lang_suffix(args.language)
+
+    prompt = template.format(
+        company=company,
+        context=context,
+        language_instruction=lang_instr,
+    )
+
+    _effort, _model = _qp(args, "research")
+    response = call_claude(
+        prompt,
+        model=_model,
+        timeout=args.timeout,
+        logger=logger,
+        allowed_tools=["WebSearch", "WebFetch"],
+        effort=_effort,
+    )
+    if not response:
+        logger.warning(f"  R0: Claude returned no results for {company}")
+        return list(pdf_dir.glob("*.pdf"))
+
+    documents = extract_json_from_response(response)
+    if not isinstance(documents, list):
+        logger.warning(f"  R0: Invalid JSON from Claude for {company}")
+        return list(pdf_dir.glob("*.pdf"))
+
+    downloaded: list[Path] = []
+    valid_documents = [doc for doc in documents if isinstance(doc, dict)]
+    if len(valid_documents) > 6:
+        logger.warning(f"  R0: Claude returned {len(valid_documents)} documents, truncating to 6")
+
+    for doc in valid_documents[:6]:
+        if not isinstance(doc, dict):
+            continue
+        url = doc.get("url")
+        filename = doc.get("filename")
+        doc_type = doc.get("type", "")
+        if doc_type and doc_type not in _R0_DOCUMENT_TYPES:
+            logger.warning(f"  R0: Skipping unsupported document type '{doc_type}' for {filename or url}")
+            continue
+        if not url or not filename:
+            desc = doc.get("description", "")
+            if not url:
+                logger.info(f"  R0: Manual download needed: {desc}")
+            continue
+        # Prefer original filename from URL; fall back to Claude-generated name
+        url_basename = Path(unquote(urlparse(url).path)).name
+        if url_basename.lower().endswith(".pdf") and len(url_basename) > 4:
+            filename = sanitize_filename(url_basename, max_len=120, fallback=filename)
+        else:
+            filename = sanitize_filename(filename, max_len=120, fallback="document.pdf")
+        if not filename.lower().endswith(".pdf"):
+            filename += ".pdf"
+        pdf_path = pdf_dir / filename
+        if pdf_path.exists():
+            logger.info(f"  Already cached: {filename}")
+            downloaded.append(pdf_path)
+            continue
+        if filename in workdir_pdfs:
+            shutil.copy2(workdir_pdfs[filename], pdf_path)
+            logger.info(f"  Reused from workdir: {filename}")
+            downloaded.append(pdf_path)
+            continue
+        result = download_pdf(url, pdf_path, logger)
+        if result:
+            downloaded.append(result)
+            record_source(
+                args.workdir,
+                url=url,
+                local_path=pdf_path,
+                source_type="pdf",
+                document_type=doc_type,
+                title=doc.get("title", filename),
+                description=doc.get("description", ""),
+                is_official=True,
+            )
+
+    # Include any manually placed PDFs
+    for p in sorted(pdf_dir.glob("*.pdf")):
+        if p not in downloaded:
+            downloaded.append(p)
+
+    return downloaded
+
+
+def stage_r1_r2_classify_and_pages(
+    pdf_files: list[Path],
+    md_dir: Path,
+    args: Namespace,
+    logger: logging.Logger,
+    prompts_dir: Path,
+) -> list[dict]:
+    """Classify documents and determine relevant page ranges (Stages R1–R2).
+
+    Returns a list of dicts: ``{"pdf": Path, "md": Path, "page_range": str, "cached": bool}``.
+    """
+    template = load_prompt("research_classify_document", prompts_dir)
+    context = context_block(args)
+    lang_instr = lang_suffix(args.language)
+    md_dir.mkdir(parents=True, exist_ok=True)
+
+    plan: list[dict] = []
+
+    for pdf_path in pdf_files:
+        md_path = md_dir / pdf_path.with_suffix(".md").name
+        if md_path.exists() and _is_md_content_valid(md_path):
+            logger.info(f"  R1: Already converted (cached): {md_path.name}")
+            plan.append({"pdf": pdf_path, "md": md_path, "page_range": "", "cached": True})
+            continue
+        elif md_path.exists():
+            logger.warning(f"  R1: Cached file has no real content, reconverting: {md_path.name}")
+            md_path.unlink()
+
+        # Determine total pages via PyMuPDF if available
+        total_pages = _get_pdf_page_count(pdf_path, logger)
+        if total_pages is None:
+            logger.warning(f"  R1: Cannot read page count for {pdf_path.name}, will convert all")
+            plan.append({"pdf": pdf_path, "md": md_path, "page_range": "1-999", "cached": False})
+            continue
+
+        # Short documents: convert entirely
+        if total_pages <= 30:
+            logger.info(f"  R1: Short document ({total_pages} pages), converting all: {pdf_path.name}")
+            plan.append({"pdf": pdf_path, "md": md_path, "page_range": f"1-{total_pages}", "cached": False})
+            continue
+
+        # Long documents: ask Claude to classify and pick pages
+        preview_pages = min(5, total_pages)
+        prompt = template.format(
+            filename=pdf_path.name,
+            total_pages=total_pages,
+            context=context,
+            preview_pages=preview_pages,
+            language_instruction=lang_instr,
+        )
+
+        _effort, _model = _qp(args, "relevance")
+        response = call_claude(
+            f"{prompt}\n\nRead this PDF file (first {preview_pages} pages): {pdf_path}",
+            model=_model,
+            timeout=args.timeout,
+            logger=logger,
+            extra_allowed_dirs=[pdf_path.parent],
+            effort=_effort,
+        )
+
+        if not response:
+            logger.warning(f"  R2: Classification failed for {pdf_path.name}, converting all")
+            plan.append({"pdf": pdf_path, "md": md_path, "page_range": f"1-{total_pages}", "cached": False})
+            continue
+
+        classification = extract_json_from_response(response)
+        if not isinstance(classification, dict):
+            logger.warning(f"  R2: Invalid classification JSON for {pdf_path.name}, converting all")
+            plan.append({"pdf": pdf_path, "md": md_path, "page_range": f"1-{total_pages}", "cached": False})
+            continue
+
+        if classification.get("convert_all", False):
+            page_range = f"1-{total_pages}"
+        else:
+            page_range = classification.get("page_range", f"1-{total_pages}")
+            normalized_page_range = normalize_page_range(page_range, total_pages)
+            if normalized_page_range is None:
+                logger.warning(f"  R2: Invalid page range '{page_range}' for {pdf_path.name}, converting all")
+                page_range = f"1-{total_pages}"
+            else:
+                page_range = normalized_page_range
+
+        rationale = classification.get("rationale", "")
+        doc_type = classification.get("doc_type", "unknown")
+        if doc_type not in _R1_R2_DOCUMENT_TYPES:
+            logger.warning(f"  R2: Unsupported doc_type '{doc_type}' for {pdf_path.name}, using 'other'")
+            doc_type = "other"
+        logger.info(f"  R2: {pdf_path.name} — {doc_type}, pages: {page_range}")
+        if rationale:
+            logger.debug(f"      Rationale: {rationale}")
+
+        plan.append({"pdf": pdf_path, "md": md_path, "page_range": page_range, "cached": False})
+
+    return plan
+
+
+def _get_pdf_page_count(pdf_path: Path, logger: logging.Logger) -> int | None:
+    """Return the number of pages in a PDF, or None if PyMuPDF is unavailable."""
+    try:
+        import fitz  # PyMuPDF
+
+        with fitz.open(pdf_path) as doc:
+            return len(doc)
+    except ImportError:
+        logger.debug("  PyMuPDF (fitz) not installed — cannot count PDF pages")
+        return None
+    except Exception as e:
+        logger.warning(f"  Could not read {pdf_path.name}: {e}")
+        return None
+
+
+def stage_r3_convert(
+    conversion_plan: list[dict],
+    args: Namespace,
+    logger: logging.Logger,
+) -> list[Path]:
+    """Convert PDFs to Markdown based on R1-R2 plan (Stage R3)."""
+    converted: list[Path] = []
+    pdf_converter = args.pdf_converter or _detect_pdf_converter()
+
+    # Separate cached items from items that need conversion.
+    cached = [item for item in conversion_plan if item["cached"]]
+    to_convert = [item for item in conversion_plan if not item["cached"]]
+
+    for item in cached:
+        converted.append(item["md"])
+
+    if not to_convert:
+        return converted
+
+    model = args.model or "sonnet"
+    r3_workers = min(len(to_convert), getattr(args, "research_workers", 2))
+
+    def _convert_one(item: dict) -> Path | None:
+        return convert_pdf_pages(
+            item["pdf"],
+            item["md"],
+            item["page_range"],
+            logger,
+            model=model,
+            pdf_converter=pdf_converter,
+        )
+
+    if r3_workers <= 1:
+        for item in to_convert:
+            result = _convert_one(item)
+            if result:
+                converted.append(result)
+            else:
+                logger.warning(f"  R3: Conversion failed for {item['pdf'].name}")
+    else:
+        logger.info(f"  R3: Converting {len(to_convert)} PDF(s) with {r3_workers} workers")
+        with ThreadPoolExecutor(max_workers=r3_workers) as pool:
+            future_to_item = {pool.submit(_convert_one, item): item for item in to_convert}
+            for future in as_completed(future_to_item):
+                item = future_to_item[future]
+                try:
+                    result = future.result(timeout=args.timeout + args.future_timeout)
+                    if result:
+                        converted.append(result)
+                    else:
+                        logger.warning(f"  R3: Conversion failed for {item['pdf'].name}")
+                except Exception as e:
+                    logger.warning(f"  R3: Conversion error for {item['pdf'].name}: {e!r}")
+
+    return converted
+
+
+def stage_r4_copy_to_workdir(
+    md_files: list[Path],
+    pdf_files: list[Path],
+    company_name: str,
+    args: Namespace,
+    logger: logging.Logger,
+) -> list[Path]:
+    """Copy converted MD files to the working directory (Stage R4).
+
+    If research_dir is already inside workdir, skip copying — files are
+    already accessible via collect_materials().
+    """
+    # Check if research_dir IS the expected Materials/IR Research/ path
+    expected_ir_dir = (args.workdir / DIR_MATERIALS / DIR_IR_RESEARCH).resolve()
+    try:
+        args.research_dir.resolve().relative_to(expected_ir_dir)
+        # research_dir is the standard Materials/IR Research/ — files are already in place
+        logger.info(f"  R4: {company_name}: research_dir is inside Materials/IR Research, no copy needed ({len(md_files)} files)")
+        return md_files
+    except ValueError:
+        pass  # research_dir is external or custom, need to copy
+
+    materials_dir = (
+        args.workdir
+        / DIR_MATERIALS
+        / DIR_IR_RESEARCH
+        / company_name
+    )
+    pdf_dest_dir = materials_dir / "pdf"
+    md_dest_dir = materials_dir / "md"
+    pdf_dest_dir.mkdir(parents=True, exist_ok=True)
+    md_dest_dir.mkdir(parents=True, exist_ok=True)
+
+    copied: list[Path] = []
+    path_map: dict[Path, Path] = {}
+    for pdf_path in pdf_files:
+        dest = pdf_dest_dir / pdf_path.name
+        shutil.copy2(pdf_path, dest)
+        path_map[pdf_path] = dest
+        logger.debug(f"  R4: Copied {pdf_path.name} -> {dest}")
+    for md_path in md_files:
+        dest = md_dest_dir / md_path.name
+        shutil.copy2(md_path, dest)
+        copied.append(dest)
+        path_map[md_path] = dest
+        logger.debug(f"  R4: Copied {md_path.name} -> {dest}")
+
+    remap_source_local_paths(args.workdir, path_map)
+    logger.info(f"  R4: {company_name}: {len(copied)} MD files -> {materials_dir}")
+    return copied
+
+
+def run_research_substage(
+    args: Namespace,
+    logger: logging.Logger,
+    prompts_dir: Path,
+) -> list[Path]:
+    """Execute the full Research substage (R0-R4) for configured companies.
+
+    Returns the list of MD files copied into the working directory.
+    """
+    research_dir = args.research_dir
+    if not research_dir.exists():
+        research_dir.mkdir(parents=True, exist_ok=True)
+
+    company_dirs = sorted(
+        d for d in research_dir.iterdir()
+        if d.is_dir() and d.name != "company_summaries"
+    )
+
+    # Filter by --research-companies if specified; otherwise default to the target company only.
+    if args.research_companies:
+        requested = {c.lower() for c in args.research_companies}
+        company_dirs = [d for d in company_dirs if d.name.lower() in requested]
+        if not company_dirs:
+            logger.warning("Research substage: none of --research-companies matched directories")
+            return []
+    else:
+        company_dirs = [d for d in company_dirs if d.name.lower() == args.company.lower()]
+        if not company_dirs:
+            # Auto-create the company directory for the target company
+            company_dir = research_dir / sanitize_filename(args.company, max_len=120)
+            company_dir.mkdir(parents=True, exist_ok=True)
+            company_dirs = [company_dir]
+            logger.info(f"Research substage: created directory for '{args.company}': {company_dir}")
+
+    logger.info("=" * 60)
+    logger.info(f"Research substage: processing {len(company_dirs)} company(ies)")
+    logger.info("=" * 60)
+
+    all_copied: list[Path] = []
+
+    for company_dir in company_dirs:
+        company_name = company_dir.name
+        logger.info(f"\n--- Research: {company_name} ---")
+
+        # R0: Discover and download
+        logger.info("  Stage R0: IR materials discovery & download")
+        pdf_files = stage_r0_discover_ir(company_name, company_dir, args, logger, prompts_dir)
+        logger.info(f"  R0: {len(pdf_files)} PDF(s) available")
+
+        md_dir = company_dir / "md"
+
+        # Collect standalone md files already present in md/ (manually placed or from a prior run)
+        # that have no corresponding PDF entry — they bypass R1-R3 and go directly to R4.
+        pdf_stems = {p.stem.lower() for p in pdf_files}
+        standalone_md: list[Path] = []
+        if md_dir.exists():
+            for md_path in sorted(md_dir.glob("*.md")):
+                if md_path.stem.lower() not in pdf_stems and md_path.stat().st_size > 0:
+                    standalone_md.append(md_path)
+        if standalone_md:
+            logger.info(f"  Found {len(standalone_md)} standalone MD file(s) in md/")
+
+        if not pdf_files and not standalone_md:
+            logger.info(f"  No PDF or MD files for {company_name}, skipping")
+            continue
+
+        # R1-R2: Classify and determine page ranges (PDF-backed files only)
+        logger.info("  Stages R1-R2: Classify documents & determine page ranges")
+        plan = stage_r1_r2_classify_and_pages(pdf_files, md_dir, args, logger, prompts_dir)
+
+        # R3: Convert
+        logger.info("  Stage R3: PDF -> MD conversion")
+        md_files = stage_r3_convert(plan, args, logger)
+        # Merge in standalone md files (they require no conversion)
+        for sm in standalone_md:
+            if sm not in md_files:
+                md_files.append(sm)
+        if not md_files:
+            logger.warning(f"  No MD files produced for {company_name}")
+            continue
+        logger.info(f"  R3: {len(md_files)} MD file(s) ready")
+
+        # R4: Copy to workdir
+        logger.info("  Stage R4: Copy to working directory")
+        copied = stage_r4_copy_to_workdir(md_files, pdf_files, company_name, args, logger)
+        all_copied.extend(copied)
+
+    logger.info(f"\nResearch substage done: {len(all_copied)} total MD files in workdir")
+    return all_copied
+
+
+# ── Stage helpers ─────────────────────────────────────────────────────────
+
+
+def _split_stage_4_template(template: str) -> tuple[str, str] | None:
+    marker = "# Stage 4b:"
+    head, separator, tail = template.partition(marker)
+    if not separator or not head.strip() or not tail.strip():
+        return None
+    return head, f"{marker}{tail}"
+
+
+def _extract_tiered_source_urls(article_text: str) -> list[tuple[str, int]]:
+    """Extract per-source URLs and tiers from a Claude Stage 2 article."""
+    tiered_urls: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    pattern = re.compile(r"^\s*-\s*\[T([1-4])\]\s*\[[^\]]+\]\((https?://[^)]+)\)", re.MULTILINE)
+    for match in pattern.finditer(article_text):
+        tier = int(match.group(1))
+        url = match.group(2).strip()
+        key = (url, tier)
+        if key in seen:
+            continue
+        seen.add(key)
+        tiered_urls.append(key)
+    return tiered_urls
+
+
+def _infer_article_tier(
+    article_text: str,
+    *,
+    official_domains: set[str],
+) -> tuple[int, list[tuple[str, int]]]:
+    """Determine article tier and preserve per-source tier mappings when available."""
+    tiered_urls = _extract_tiered_source_urls(article_text)
+    if tiered_urls:
+        dominant_tier = min(tier for _, tier in tiered_urls)
+        return dominant_tier, tiered_urls
+
+    tier_match = re.search(r"<!--\s*source_tier:\s*(\d)\s*-->", article_text)
+    fallback_tier = int(tier_match.group(1)) if tier_match and int(tier_match.group(1)) in (1, 2, 3, 4) else None
+
+    raw_urls = [u.strip("()") for u in re.findall(r"\(https?://[^\)]+\)", article_text)]
+    seen_urls: set[str] = set()
+    deduped_urls: list[str] = []
+    for url in raw_urls:
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        deduped_urls.append(url)
+
+    if fallback_tier is None:
+        fallback_tier = 3
+        for src_url in deduped_urls:
+            if _extract_domain(src_url) in official_domains:
+                fallback_tier = 2
+                break
+
+    return fallback_tier, [(url, fallback_tier) for url in deduped_urls]
+
+
+def _tier_to_document_type(source_tier: int) -> str:
+    return {
+        1: "strategic_doc",
+        2: "press_release",
+        3: "article",
+        4: "secondary",
+    }.get(source_tier, "article")
+
+
+def _postprocess_citations(text: str, logger: logging.Logger, language: str = "en") -> str:
+    """Deterministic post-processing: convert leftover [SRC:] tags to [^N] footnotes.
+
+    If Claude's Pass 2 already produced proper [^N] footnotes, this is a no-op.
+    If [SRC:] tags remain unconverted, they are collected into a footnote section.
+    Also validates that footnote definitions reference actual filenames.
+    """
+    sources_header = "Источники" if language == "ru" else "Sources"
+    stub_text = "источник не указан" if language == "ru" else "source not specified"
+
+    # Check if there are unconverted [SRC:] tags
+    src_pattern = re.compile(
+        r"\[SRC:\s*([^\]]+)\]",
+    )
+    src_matches = list(src_pattern.finditer(text))
+    if not src_matches:
+        # No leftover [SRC:] tags — Claude did its job.
+        # Validate: every [^N] ref has a matching [^N]: definition.
+        fn_refs = set(re.findall(r"\[\^(\d+)\](?!:)", text))
+        fn_defs = set(re.findall(r"^\[\^(\d+)\]:", text, re.MULTILINE))
+        orphans = fn_refs - fn_defs
+        if orphans:
+            logger.warning(f"  Citation post-processing: {len(orphans)} orphan footnote(s) — adding stub definitions")
+            # Ensure there's a Sources section
+            if not re.search(r"^##\s*(Sources|Источники)", text, re.MULTILINE | re.IGNORECASE):
+                text = text.rstrip() + f"\n\n## {sources_header}\n"
+            stubs = "\n".join(f"[^{n}]: {stub_text}" for n in sorted(orphans, key=int))
+            text = text.rstrip() + "\n" + stubs + "\n"
+        return text
+
+    logger.info(f"  Citation post-processing: converting {len(src_matches)} leftover [SRC:] tags to footnotes")
+
+    # Collect unique SRC definitions and assign footnote numbers
+    # Start numbering after any existing [^N] footnotes
+    existing_fn = re.findall(r"\[\^(\d+)\]", text)
+    next_fn = max((int(n) for n in existing_fn), default=0) + 1
+
+    src_to_fn: dict[str, int] = {}
+    fn_definitions: list[str] = []
+
+    def _replace_src(m: re.Match) -> str:
+        nonlocal next_fn
+        src_content = m.group(1).strip()
+        if src_content not in src_to_fn:
+            src_to_fn[src_content] = next_fn
+            # Parse directness marker
+            evidence = ""
+            for marker in ("INDIRECT", "DIRECT", "DECLARED", "SUPPORTED", "INFERRED"):
+                if marker in src_content.upper():
+                    if marker == "DIRECT":
+                        evidence = "[DECLARED]"
+                    elif marker == "INDIRECT":
+                        evidence = "[INFERRED]"
+                    else:
+                        evidence = f"[{marker}]"
+                    break
+            if not evidence:
+                evidence = "[SUPPORTED]"
+            # Clean up the source reference and split into filename + location
+            clean_ref = re.sub(r",?\s*(DIRECT|INDIRECT|DECLARED|SUPPORTED|INFERRED)\s*", "", src_content, flags=re.IGNORECASE).strip()
+            # Split "file.md, стр. 5 / строки 10-20" into filename and location
+            parts = re.split(r",\s*", clean_ref, maxsplit=1)
+            filename_part = parts[0].strip()
+            location_part = parts[1].strip() if len(parts) > 1 else ""
+            # Format: `filename.md`, стр. X — matching Stage 7 parser expectations
+            if location_part:
+                fn_definitions.append(f"[^{next_fn}]: {evidence} `{filename_part}`, {location_part}")
+            else:
+                fn_definitions.append(f"[^{next_fn}]: {evidence} `{filename_part}`")
+            next_fn += 1
+        return f"[^{src_to_fn[src_content]}]"
+
+    result = src_pattern.sub(_replace_src, text)
+
+    # Append footnote definitions if we added any
+    if fn_definitions:
+        # Check if there's already a Sources section
+        if not re.search(r"^##\s*(Sources|Источники)", result, re.MULTILINE | re.IGNORECASE):
+            result = result.rstrip() + f"\n\n## {sources_header}\n\n"
+        result = result.rstrip() + "\n" + "\n".join(fn_definitions) + "\n"
+
+    return result
+
+
+def _two_pass_or_direct(
+    materials: list[Path],
+    args: Namespace,
+    logger: logging.Logger,
+    *,
+    prompt: str,
+    extract_prompt: str,
+    extract_task: str,
+    synthesize_task: str,
+    reduction_instruction: str,
+    reduction_task: str,
+    extracted_data_label: str = "Extracted data",
+    timeout_multiplier: int = 1,
+) -> str | None:
+    if not materials:
+        logger.error("No materials available for synthesis")
+        return None
+
+    total_size = estimate_text_size(materials)
+    logger.info(f"Materials: {len(materials)} files, ~{total_size // 1024} KB")
+    if total_size <= 0:
+        logger.error("No readable markdown content available for synthesis")
+        return None
+
+    if total_size <= args.max_context_chars:
+        _effort, _model = _qp(args, synthesize_task)
+        return call_claude_with_files(
+            prompt, materials, _model, args.timeout * timeout_multiplier, logger, effort=_effort,
+        )
+
+    logger.info("Large material set — two-pass processing")
+    chunks = chunk_file_list(materials, args.chunk_size)
+    extracts: list[str] = []
+    _eff_extract, _mod_extract = _qp(args, extract_task)
+    for i, chunk in enumerate(chunks, 1):
+        logger.info(f"  Pass 1 — chunk {i}/{len(chunks)}")
+        resp = call_claude_with_files(
+            extract_prompt, chunk, _mod_extract, args.timeout, logger, effort=_eff_extract,
+        )
+        if resp:
+            extracts.append(resp)
+
+    combined = _reduce_extracts_to_fit_context(
+        extracts, args, logger,
+        reduction_instruction=reduction_instruction,
+        reduction_task=reduction_task,
+    )
+    if not combined:
+        return None
+
+    full_prompt = f"{prompt}\n\n{extracted_data_label}:\n{combined}"
+    _effort, _model = _qp(args, synthesize_task)
+    return call_claude(full_prompt, _model, args.timeout * timeout_multiplier, logger, effort=_effort)
+
+
+def _reduce_extracts_to_fit_context(
+    extracts: list[str],
+    args: Namespace,
+    logger: logging.Logger,
+    *,
+    reduction_instruction: str,
+    reduction_task: str,
+) -> str | None:
+    blocks = [extract.strip() for extract in extracts if extract and extract.strip()]
+    if not blocks:
+        return None
+
+    round_number = 1
+    combined = "\n\n---\n\n".join(blocks)
+    while len(combined) > args.max_context_chars and len(blocks) > 1:
+        logger.info(
+            f"  Reduction pass {round_number}: extracted data is {len(combined)} chars, compacting before final synthesis"
+        )
+        reduced_blocks: list[str] = []
+        _effort, _model = _qp(args, reduction_task)
+        for i, chunk in enumerate(chunk_text_blocks(blocks, args.max_context_chars), 1):
+            logger.info(f"    Reduce chunk {i}")
+            prompt = (
+                f"{reduction_instruction}\n\n"
+                "Preserve concrete facts, names, dates, uncertainty markers, and [SRC: ...] source tags. Remove repetition.\n\n"
+                f"Extracted data:\n{chunk}"
+            )
+            reduced = call_claude(prompt, _model, args.timeout, logger, effort=_effort)
+            if reduced and reduced.strip():
+                reduced_blocks.append(reduced.strip())
+            else:
+                reduced_blocks.append(chunk[: args.max_context_chars].rstrip())
+
+        reduced_combined = "\n\n---\n\n".join(reduced_blocks)
+        if len(reduced_combined) >= len(combined):
+            logger.warning("  Reduction did not shrink the extracted data; applying a hard cap for final synthesis")
+            return reduced_combined[: args.max_context_chars].rstrip()
+
+        blocks = reduced_blocks
+        combined = reduced_combined
+        round_number += 1
+
+    return combined[: args.max_context_chars].rstrip()
+
+
+def stage_1_scan_and_queries(args: Namespace, logger: logging.Logger, prompts_dir: Path) -> list[str] | None:
+    logger.info("=" * 60)
+    logger.info("Stage 1/6: Scan and generate search queries")
+    logger.info("=" * 60)
+
+    materials = collect_materials(args.workdir)
+    logger.info(f"Found {len(materials)} files in {args.workdir}")
+
+    if args.skip_search:
+        logger.info("Web search skipped (--skip-search)")
+        return []
+
+    template = load_prompt("stage_1_scan_and_queries", prompts_dir)
+    summaries = file_summaries(materials[:30])
+    context = context_block(args)
+    lang_instr = lang_suffix(args.language)
+    use_claude_search = args.search_engine == "claude"
+    search_mode_instruction = _build_search_mode_instruction(args.search_engine)
+
+    prompt = template.format(
+        company=args.company,
+        parent_company=args.parent_company or "",
+        context=context,
+        summaries=summaries or "(empty — no materials yet)",
+        search_mode_instruction=search_mode_instruction,
+        language_instruction=lang_instr,
+    )
+
+    _effort, _model = _qp(args, "query")
+    response = call_claude(prompt, _model, args.timeout, logger, effort=_effort)
+    if not response:
+        logger.error("Failed to generate search queries/themes")
+        return None
+
+    queries = extract_json_from_response(response)
+    if not isinstance(queries, list):
+        logger.error("Claude returned invalid JSON")
+        return None
+
+    queries = [q for q in queries if isinstance(q, str)]
+    if not validate_stage_1_output(args.search_engine, queries):
+        logger.error("Claude returned invalid Stage 1 output for the selected search mode")
+        return None
+
+    label = "research themes" if use_claude_search else "search queries"
+    logger.info(f"Generated {len(queries)} {label}")
+
+    queries_path = args.processing_dir / "stage_1_queries.json"
+    queries_path.write_text(json.dumps(queries, ensure_ascii=False, indent=2), encoding="utf-8")
+    return queries
+
+
+def stage_2_claude_web_search(
+    themes: list[str] | None, args: Namespace, logger: logging.Logger, prompts_dir: Path
+) -> list[Path] | None:
+    logger.info("=" * 60)
+    logger.info("Stage 2/6: Web research via Claude WebSearch")
+    logger.info("=" * 60)
+
+    if args.skip_search:
+        logger.info("Web search skipped")
+        return []
+    if not themes:
+        logger.error("No research themes available for Stage 2")
+        return None
+
+    template = load_prompt("stage_2_web_research_claude", prompts_dir)
+    articles_dir = args.workdir / DIR_MATERIALS / DIR_ARTICLES
+    articles_dir.mkdir(parents=True, exist_ok=True)
+    originals_dir = articles_dir / DIR_ORIGINALS
+    originals_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_articles: list[Path] = []
+    ok_count = 0
+    fail_count = 0
+    lang_instr = lang_suffix(args.language)
+    parent_note = f" (division of {args.parent_company})" if args.parent_company else ""
+    context = context_block(args)
+
+    def _research(item: tuple[int, str]) -> tuple[int, str, str | None]:
+        idx, theme = item
+        t0 = time.time()
+        prompt = template.format(
+            company=args.company,
+            parent_company=parent_note,
+            context=context,
+            theme=theme,
+            language_instruction=lang_instr,
+        )
+        _effort, _model = _qp(args, "research")
+        result = call_claude(
+            prompt,
+            model=_model,
+            timeout=args.timeout,
+            logger=logger,
+            allowed_tools=["WebSearch", "WebFetch"],
+            effort=_effort,
+        )
+        elapsed = time.time() - t0
+        logger.debug(f"  Research [{idx}/{len(themes)}] {elapsed:.1f}s: {theme[:60]}")
+        return (idx, theme, result)
+
+    logger.info(f"Parallel research ({len(themes)} themes, {args.research_workers} threads)...")
+    with ThreadPoolExecutor(max_workers=args.research_workers) as pool:
+        future_to_theme = {pool.submit(_research, (i, t)): t for i, t in enumerate(themes, 1)}
+        for future in as_completed(future_to_theme):
+            theme_text = future_to_theme[future]
+            try:
+                idx, theme, result = future.result(timeout=args.timeout + args.future_timeout)
+                if validate_markdown_artifact(result or "", min_chars=200):
+                    ok_count += 1
+                    safe_theme = sanitize_filename(theme, max_len=60)
+                    official_domains = _get_official_domains(_load_sources(args.workdir))
+                    tier, tiered_source_urls = _infer_article_tier(result, official_domains=official_domains)
+                    safe_domain = "claude_research"
+                    filename = f"{idx:02d}_T{tier}_{safe_domain}_{safe_theme}.md"
+                    article_path = unique_output_path(articles_dir / filename)
+                    article_path.write_text(result, encoding="utf-8")
+                    save_original_pages(result, originals_dir, ok_count, logger)
+                    saved_articles.append(article_path)
+                    # Record all extracted source URLs with their individual tiers when available.
+                    for src_url, src_tier in tiered_source_urls:
+                        record_source(
+                            args.workdir,
+                            url=src_url,
+                            local_path=article_path,
+                            source_type="article",
+                            document_type=_tier_to_document_type(src_tier),
+                            title=theme[:60],
+                            source_tier=src_tier,
+                        )
+                    if not tiered_source_urls:
+                        record_source(
+                            args.workdir,
+                            url=f"claude_websearch://{safe_theme}",
+                            local_path=article_path,
+                            source_type="article",
+                            document_type=_tier_to_document_type(tier),
+                            title=theme[:60],
+                            source_tier=tier,
+                        )
+                    logger.info(f"  [{ok_count + fail_count}/{len(themes)}] Done (T{tier}): {theme[:60]} ({len(result)} chars)")
+                else:
+                    fail_count += 1
+                    logger.warning(f"  [{ok_count + fail_count}/{len(themes)}] Empty: {theme[:60]}")
+            except TimeoutError:
+                fail_count += 1
+                logger.warning(f"  TIMEOUT: {theme_text[:60]}")
+            except Exception as e:
+                fail_count += 1
+                logger.warning(f"  ERROR: {theme_text[:60]} — {e!r}")
+
+    logger.info(f"Research done: {ok_count} articles, {fail_count} errors")
+    return saved_articles if saved_articles else None
+
+
+def stage_2_ddg_search(
+    queries: list[str] | None, args: Namespace, logger: logging.Logger, prompts_dir: Path
+) -> list[Path] | None:
+    logger.info("=" * 60)
+    logger.info("Stage 2/6: Web search via DuckDuckGo")
+    logger.info("=" * 60)
+
+    if args.skip_search:
+        logger.info("Web search skipped")
+        return []
+    if not queries:
+        logger.error("No search queries available for Stage 2")
+        return None
+
+    if DDGS is None:
+        logger.error("duckduckgo-search not installed: pip install duckduckgo-search")
+        return None
+    if trafilatura is None:
+        logger.error("trafilatura not installed: pip install trafilatura")
+        return None
+    if requests is None:
+        logger.error("requests not installed: pip install requests")
+        return None
+
+    template = load_prompt("stage_2_web_research_ddg", prompts_dir)
+    lang_instr = lang_suffix(args.language)
+    context = context_block(args)
+    articles_dir = args.workdir / DIR_MATERIALS / DIR_ARTICLES
+    articles_dir.mkdir(parents=True, exist_ok=True)
+
+    all_results: list[dict] = []
+    seen_urls: set[str] = set()
+
+    def _search(query: str) -> list[dict]:
+        try:
+            with DDGS(timeout=30) as ddgs:
+                results = list(ddgs.text(query, max_results=args.search_results_per_query))
+            return [
+                {"url": r.get("href", ""), "title": r.get("title", ""), "body": r.get("body", "")}
+                for r in results
+                if r.get("href")
+            ]
+        except Exception as e:
+            logger.warning(f"  DDG search error for '{query[:60]}': {e!r}")
+            return []
+
+    logger.info(f"Parallel search ({len(queries)} queries, {args.download_workers} threads)...")
+    with ThreadPoolExecutor(max_workers=args.download_workers) as pool:
+        future_to_query = {pool.submit(_search, q): q for q in queries}
+        for future in as_completed(future_to_query):
+            query = future_to_query[future]
+            try:
+                results = future.result(timeout=args.future_timeout)
+                for r in results:
+                    url = r["url"]
+                    if url not in seen_urls:
+                        seen_urls.add(url)
+                        all_results.append(r)
+                logger.info(f"  '{query[:60]}' → {len(results)} results")
+            except Exception as e:
+                logger.warning(f"  Search error for '{query[:60]}': {e!r}")
+
+    logger.info(f"Search done: {len(all_results)} unique URLs")
+    search_results_path = args.processing_dir / "stage_2_search_results.json"
+    search_results_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    raw_dir = args.processing_dir / "stage_2_raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    downloaded: list[dict] = []
+
+    def _download(r: dict) -> dict | None:
+        try:
+            text = fetch_url_text(r["url"], max_bytes=args.http_max_bytes, timeout=30)
+            if not text:
+                return None
+            return {**r, "text": text}
+        except Exception as e:
+            logger.debug(f"  Download error {r['url'][:80]}: {e!r}")
+            return None
+
+    urls_to_download = all_results[: args.max_articles * 3]
+    logger.info(f"Downloading {len(urls_to_download)} pages ({args.download_workers} threads)...")
+    with ThreadPoolExecutor(max_workers=args.download_workers) as pool:
+        future_to_url = {pool.submit(_download, r): r["url"] for r in urls_to_download}
+        for future in as_completed(future_to_url):
+            try:
+                result = future.result(timeout=args.future_timeout)
+                if result:
+                    downloaded.append(result)
+                    logger.info(f"  Downloaded: {result.get('title', result['url'])[:60]} ({len(result['text'])} chars)")
+            except Exception as e:
+                logger.debug(f"  Download error: {e!r}")
+
+    logger.info(f"Download done: {len(downloaded)} pages")
+    saved_articles: list[Path] = []
+    processed = 0
+
+    for r in downloaded:
+        if processed >= args.max_articles:
+            break
+
+        text = truncate_text_for_prompt(r["text"], max_chars=ARTICLE_PROMPT_TEXT_LIMIT)
+
+        prompt = template.format(
+            company=args.company,
+            context=context,
+            url=r["url"],
+            title=r.get("title", "N/A"),
+            text=text,
+            language_instruction=lang_instr,
+        )
+
+        logger.info(f"  Processing: {r.get('title', r['url'])[:60]}...")
+        _effort, _model = _qp(args, "relevance")
+        response = call_claude(prompt, _model, args.timeout, logger, effort=_effort)
+        if not response:
+            continue
+
+        data = extract_json_from_response(response)
+        if not isinstance(data, dict) or not data.get("relevant"):
+            logger.debug("  Not relevant, skipping")
+            continue
+
+        date = sanitize_filename(data.get("date", "00-00"), max_len=10, fallback="00-00")
+        author = sanitize_filename(data.get("author", ""))
+        title = sanitize_filename(data.get("title", "Article"))
+        content = data.get("content", "")
+        if not content:
+            continue
+
+        # Determine source tier (1-4) with domain-based fallback
+        source_tier = data.get("source_tier", 4)
+        if not isinstance(source_tier, int) or source_tier not in (1, 2, 3, 4):
+            source_tier = 4
+        domain = _extract_domain(r["url"])
+        official_domains = _get_official_domains(_load_sources(args.workdir))
+        if domain in official_domains and source_tier > 2:
+            source_tier = 2  # official domain → at least tier 2
+
+        # Map tier to document_type for sources.json
+        doc_type = _tier_to_document_type(source_tier)
+
+        # New filename format: T{tier}_{domain}_{title}.md
+        safe_domain = sanitize_filename(domain.split(".")[0] if domain else "web", max_len=20)
+        filename = f"{processed + 1:02d}_T{source_tier}_{safe_domain}_{title}.md"
+        article_path = unique_output_path(articles_dir / filename)
+        full_content = f"[Source]({r['url']})\n\n{content}"
+        article_path.write_text(full_content, encoding="utf-8")
+        saved_articles.append(article_path)
+        processed += 1
+        logger.info(f"  Saved: {article_path.name} (tier {source_tier})")
+        # Extract published_year from date (format: "YY-MM" or "YYYY-MM")
+        raw_date = data.get("date", "")
+        pub_year = None
+        if raw_date:
+            ym = re.match(r"(\d{2,4})-", raw_date)
+            if ym:
+                y = int(ym.group(1))
+                pub_year = y if y > 100 else 2000 + y
+
+        record_source(
+            args.workdir,
+            url=r["url"],
+            local_path=article_path,
+            source_type="article",
+            document_type=doc_type,
+            title=data.get("title", r.get("title", "")),
+            source_tier=source_tier,
+            published_year=pub_year,
+        )
+
+    logger.info(f"Total saved: {len(saved_articles)} articles")
+    return saved_articles if saved_articles else None
+
+
+def stage_3_org_structure(args: Namespace, logger: logging.Logger, prompts_dir: Path) -> Path | None:
+    logger.info("=" * 60)
+    logger.info("Stage 3/6: Organizational structure")
+    logger.info("=" * 60)
+
+    materials = collect_materials(args.workdir)
+    template = load_prompt("stage_3_org_structure", prompts_dir)
+    context = context_block(args)
+    lang_instr = lang_suffix(args.language)
+    output_path = args.workdir / f"Org Structure (Hypothesis) {args.company}.md"
+
+    prompt = template.format(
+        company=args.company,
+        parent_company=args.parent_company or "",
+        context=context,
+        language_instruction=lang_instr,
+    )
+    result = _two_pass_or_direct(
+        materials, args, logger,
+        prompt=prompt,
+        extract_prompt=(
+            f"Extract ALL mentions of people, positions, departments, reporting lines, and appointments for "
+            f"{args.company} from the provided files. Preserve uncertainty explicitly."
+        ),
+        extract_task="extract",
+        synthesize_task="synthesize",
+        reduction_instruction=f"Consolidate extracted organizational evidence for {args.company} into a compact working note.",
+        reduction_task="extract",
+    )
+    if not result:
+        logger.error("Failed to compile org structure")
+        return None
+
+    disclaimer = HYPOTHESIS_DISCLAIMER["org_structure"][args.language]
+    result = f"{disclaimer}\n\n{result}"
+    output_path.write_text(result, encoding="utf-8")
+    logger.info(f"Org structure saved: {output_path.name}")
+    return output_path
+
+
+def stage_4_people_profiles(args: Namespace, logger: logging.Logger, prompts_dir: Path) -> list[Path] | None:
+    logger.info("=" * 60)
+    logger.info("Stage 4/6: Key people profiles")
+    logger.info("=" * 60)
+
+    org_file = args.workdir / f"Org Structure (Hypothesis) {args.company}.md"
+    if not org_file.exists():
+        logger.warning("Org structure file not found, skipping Stage 4")
+        return None
+
+    template = load_prompt("stage_4_people_profiles", prompts_dir)
+    template_parts = _split_stage_4_template(template)
+    if template_parts is None:
+        logger.error("Stage 4 prompt template is missing the required '# Stage 4b:' marker")
+        return None
+    select_template, profile_template = template_parts
+    select_prompt = select_template.format(
+        org_structure_path=str(org_file),
+        company=args.company,
+    )
+
+    _effort, _model = _qp(args, "select")
+    response = call_claude_with_files(select_prompt, [org_file], _model, args.timeout, logger, effort=_effort)
+    if not response:
+        logger.error("Failed to identify key people")
+        return None
+
+    people = extract_json_from_response(response)
+    if not isinstance(people, list):
+        logger.error("Invalid JSON for people list")
+        return None
+    people = [p for p in people if isinstance(p, dict) and p.get("name") and p.get("position")]
+    if not validate_stage_4_selection(people):
+        logger.error("Stage 4 selection payload does not match the expected contract")
+        return None
+
+    logger.info(f"Identified {len(people)} key executives")
+    people_dir = args.workdir / DIR_MATERIALS / DIR_PEOPLE
+    people_dir.mkdir(parents=True, exist_ok=True)
+
+    saved: list[Path] = []
+    all_materials = collect_materials(args.workdir)
+
+    # Pre-read file contents for name-based filtering (read once, reuse for every person).
+    _material_texts: dict[Path, str] = {}
+    for p in all_materials:
+        if p == org_file:
+            continue
+        try:
+            _material_texts[p] = p.read_text(encoding="utf-8", errors="replace")[:60_000]
+        except Exception:
+            pass
+
+    # Profile validation checks for English section headings, so we use a heading-preserving
+    # language instruction that translates content but keeps headings in English.
+    lang_instr = lang_suffix_preserve_headings(args.language)
+    context = context_block(args)
+    use_web = not args.skip_search
+    profile_timeout = min(args.timeout, 300)
+
+    for i, person in enumerate(people, 1):
+        name = person.get("name", "")
+        position = person.get("position", "")
+        if not name:
+            continue
+
+        logger.info(f"  [{i}/{len(people)}] {name} — {position}")
+
+        # Select materials relevant to this person: org structure + files mentioning their name.
+        name_lower = name.lower()
+        name_parts = [part.lower() for part in name.split() if len(part) > 2]
+        person_files = [org_file]
+        other_files = []
+        for p, text in _material_texts.items():
+            text_lower = text.lower()
+            if name_lower in text_lower or any(part in text_lower for part in name_parts):
+                person_files.append(p)
+            else:
+                other_files.append(p)
+        # Cap at 10 relevant files; fill remaining slots with general materials.
+        max_person_files = 10
+        if len(person_files) < max_person_files:
+            remaining = max_person_files - len(person_files)
+            person_files.extend(other_files[:remaining])
+        else:
+            person_files = person_files[:max_person_files]
+        logger.debug(f"    Materials: {len(person_files)} files selected")
+
+        prompt = profile_template.format(
+            name=name,
+            position=position,
+            company=args.company,
+            context=context,
+            web_search_enabled="enabled" if use_web else "disabled",
+            web_search_instruction=(
+                f'Perform web search for "{name} {args.company}" and "{name} interview appointment career".'
+                if use_web
+                else "Do not use web search. Use only provided local materials."
+            ),
+            language_instruction=lang_instr,
+        )
+
+        tools = ["WebSearch", "WebFetch"] if use_web else None
+        _eff_profile, _mod_profile = _qp(args, "profile")
+        result = call_claude_with_files(
+            prompt,
+            person_files,
+            _mod_profile,
+            profile_timeout,
+            logger,
+            allowed_tools=tools,
+            effort=_eff_profile,
+        )
+
+        # Fallback: retry without web search and with shorter timeout on failure.
+        if not result or len(result) < STAGE_4_PROFILE_MIN_CHARS or not validate_stage_4_profile(result):
+            if use_web:
+                logger.info("    Retrying without web search...")
+                fallback_prompt = profile_template.format(
+                    name=name,
+                    position=position,
+                    company=args.company,
+                    context=context,
+                    web_search_enabled="disabled",
+                    web_search_instruction="Do not use web search. Use only provided local materials.",
+                    language_instruction=lang_instr,
+                )
+                result = call_claude_with_files(
+                    fallback_prompt,
+                    person_files,
+                    _mod_profile,
+                    min(profile_timeout, 180),
+                    logger,
+                    effort=_eff_profile,
+                )
+
+        if not result or len(result) < STAGE_4_PROFILE_MIN_CHARS or not validate_stage_4_profile(result):
+            logger.warning("    Profile too short, skipping...")
+            continue
+
+        disclaimer = HYPOTHESIS_DISCLAIMER["profile"][args.language]
+        result = f"{disclaimer}\n\n{result}"
+
+        safe_name = sanitize_filename(name)
+        profile_path = people_dir / f"{safe_name}.md"
+        profile_path.write_text(result, encoding="utf-8")
+        saved.append(profile_path)
+        logger.info(f"    Saved: {profile_path.name}")
+
+    logger.info(f"Total saved: {len(saved)} profiles")
+    return saved if saved else None
+
+
+def stage_5_facts_and_figures(args: Namespace, logger: logging.Logger, prompts_dir: Path) -> Path | None:
+    logger.info("=" * 60)
+    logger.info("Stage 5/6: Facts and figures")
+    logger.info("=" * 60)
+
+    materials = collect_materials(args.workdir)
+    template = load_prompt("stage_5_facts_figures", prompts_dir)
+    context = context_block(args)
+    lang_instr = lang_suffix(args.language)
+    analytics_dir = args.workdir / DIR_ANALYTICS
+    analytics_dir.mkdir(parents=True, exist_ok=True)
+    output_path = analytics_dir / "Facts and Figures.md"
+
+    prompt = template.format(
+        company=args.company,
+        context=context,
+        language_instruction=lang_instr,
+    )
+    result = _two_pass_or_direct(
+        materials, args, logger,
+        prompt=prompt,
+        extract_prompt=(
+            f"Extract ALL quantitative facts, figures, metrics, dates, market shares, targets, and guidance for "
+            f"{args.company} from the provided files. "
+            f"For EVERY fact, tag with source: [SRC: filename.md, стр. X / строки Y–Z]. "
+            f"Use the exact filenames from the file listing. Preserve page markers like <!-- Страницы X–Y -->."
+        ),
+        extract_task="extract",
+        synthesize_task="synthesize",
+        reduction_instruction=f"Consolidate extracted facts and figures for {args.company} into a compact analyst note. Preserve all [SRC: ...] source tags.",
+        reduction_task="extract",
+    )
+    if not validate_markdown_artifact(result or "", min_chars=200):
+        logger.error("Failed to compile facts and figures")
+        return None
+
+    result = _postprocess_citations(result, logger, language=args.language)
+    citations_ok, citation_issues = validate_citation_artifact(
+        result,
+        allowed_filenames={p.name for p in materials},
+    )
+    if not citations_ok:
+        logger.error("Facts and figures citation validation failed:")
+        for issue in citation_issues:
+            logger.error(f"  - {issue}")
+        return None
+    output_path.write_text(result, encoding="utf-8")
+    logger.info(f"Facts and figures saved: {output_path.name}")
+    return output_path
+
+
+def stage_6_generate_strategy(args: Namespace, logger: logging.Logger, prompts_dir: Path) -> Path | None:
+    logger.info("=" * 60)
+    logger.info("Stage 6/6: Strategy generation")
+    logger.info("=" * 60)
+
+    materials = collect_materials(args.workdir)
+    template = load_prompt("stage_6_strategy_generation", prompts_dir)
+    context = context_block(args)
+    lang_instr = lang_suffix(args.language)
+    parent_note = f"This is a division of {args.parent_company}. " if args.parent_company else ""
+    output_path = args.workdir / f"Strategy (Hypothesis) {args.company}.md"
+
+    prompt = template.format(
+        company=args.company,
+        parent_company=parent_note,
+        context=context,
+        language_instruction=lang_instr,
+    )
+    result = _two_pass_or_direct(
+        materials, args, logger,
+        prompt=prompt,
+        extract_prompt=(
+            f"Extract key strategic theses for {args.company} from the provided files. Group findings by "
+            f"winning aspiration, where to play, how to win, capabilities, management systems, market trends, "
+            f"and risks. Preserve concrete figures. "
+            f"For EVERY thesis, tag with source: [SRC: filename.md, стр. X / строки Y–Z]. "
+            f"Use the exact filenames from the file listing. Preserve page markers like <!-- Страницы X–Y -->. "
+            f"Mark each source as DIRECT (company explicitly states this strategy/target) or INDIRECT "
+            f"(inferred from actions/data): [SRC: filename.md, стр. X, DIRECT] or [SRC: filename.md, стр. X, INDIRECT]."
+        ),
+        extract_task="extract_strategy",
+        synthesize_task="synthesize_strategy",
+        reduction_instruction=f"Consolidate extracted strategic theses for {args.company} into a compact strategy working note. Preserve all [SRC: ...] source tags.",
+        reduction_task="extract_strategy",
+        extracted_data_label="Extracted strategic theses",
+        timeout_multiplier=2,
+    )
+    if not validate_markdown_artifact(result or "", min_chars=500):
+        logger.error("Failed to generate strategy")
+        return None
+
+    result = _postprocess_citations(result, logger, language=args.language)
+    citations_ok, citation_issues = validate_citation_artifact(
+        result,
+        require_evidence=True,
+        allowed_filenames={p.name for p in materials},
+    )
+    if not citations_ok:
+        logger.error("Strategy citation validation failed:")
+        for issue in citation_issues:
+            logger.error(f"  - {issue}")
+        return None
+    disclaimer = HYPOTHESIS_DISCLAIMER["strategy"][args.language]
+    result = f"{disclaimer}\n\n{result}"
+    output_path.write_text(result, encoding="utf-8")
+    logger.info(f"Strategy saved: {output_path.name}")
+    return output_path
+
+
+def stage_7_confidence(args: Namespace, logger: logging.Logger) -> Path | None:
+    """Stage 7: Evidence-based confidence scoring of the generated strategy.
+
+    Pure Python — zero Claude calls. Parses footnotes from Strategy.md,
+    matches them to sources.json metadata, and computes per-section scores.
+    """
+    logger.info("=" * 60)
+    logger.info("Stage 7/7: Strategy confidence scoring")
+    logger.info("=" * 60)
+
+    strategy_path = args.workdir / f"Strategy (Hypothesis) {args.company}.md"
+    if not strategy_path.exists():
+        logger.error(f"Strategy file not found: {strategy_path}")
+        return None
+
+    strategy_text = strategy_path.read_text(encoding="utf-8")
+    sources_data = _load_sources(args.workdir)
+
+    parsed = parse_strategy_citations(strategy_text)
+    logger.info(
+        f"  Parsed: {len(parsed['sections'])} sections, "
+        f"{len(parsed['footnotes'])} footnotes"
+    )
+
+    scores = score_confidence(parsed, sources_data)
+    report = format_confidence_report(scores, args.company, args.language)
+
+    output_path = args.workdir / DIR_ANALYTICS / f"Strategy Confidence {args.company}.md"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(report, encoding="utf-8")
+
+    # Also save raw scores as JSON for programmatic use
+    json_path = output_path.with_suffix(".json")
+    json_path.write_text(
+        json.dumps(scores, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    logger.info(f"  Overall confidence: {scores['overall']}/100 ({scores['label']})")
+    for name, data in sorted(scores["sections"].items(), key=lambda x: -x[1]["score"]):
+        logger.info(f"    {name}: {data['score']}/100 ({data['label']})")
+    logger.info(f"  Report saved: {output_path.name}")
+    logger.info(f"  JSON saved: {json_path.name}")
+    return output_path
