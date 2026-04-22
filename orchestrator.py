@@ -161,6 +161,11 @@ def parse_args() -> argparse.Namespace:
         help="Filter: process only these company subdirectories in --research-dir",
     )
     parser.add_argument(
+        "--skip-research",
+        action="store_true",
+        help="Skip the Research substage (R0-R4); use when IR materials are already in place",
+    )
+    parser.add_argument(
         "--research-only",
         action="store_true",
         help="Run only the Research substage (R0-R4) without the main analytical pipeline",
@@ -205,6 +210,48 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=HTTP_MAX_BYTES,
         help=f"Maximum bytes to read from a fetched web page (default: {HTTP_MAX_BYTES})",
+    )
+    parser.add_argument(
+        "--pass1-workers",
+        type=int,
+        default=3,
+        help="Parallel workers for two-pass extraction (Pass 1 chunks) (default: 3)",
+    )
+    parser.add_argument(
+        "--stage4-workers",
+        type=int,
+        default=2,
+        help="Parallel workers for Stage 4 people profiles (default: 2)",
+    )
+    parser.add_argument(
+        "--stage4-min-local-files",
+        type=int,
+        default=3,
+        help="Minimum targeted local files per person before web search is used in Stage 4 (default: 3)",
+    )
+    parser.add_argument(
+        "--r0-claude-timeout",
+        type=int,
+        default=120,
+        help="Timeout in seconds for Claude fallback in R0 IR discovery (default: 120)",
+    )
+    parser.add_argument(
+        "--ir-domain",
+        type=str,
+        default=None,
+        help="Override R0 discovery: search this domain for IR documents",
+    )
+    parser.add_argument(
+        "--ir-url",
+        type=str,
+        default=None,
+        help="Override R0 discovery: parse this URL as an IR page to extract PDF links",
+    )
+    parser.add_argument(
+        "--ir-pdf-url",
+        type=str,
+        default=None,
+        help="Override R0 discovery: directly download this PDF URL",
     )
 
     args = parser.parse_args()
@@ -264,7 +311,16 @@ def main() -> None:
     logger.propagate = False
     ch = logging.StreamHandler(sys.stdout)
     ch.setLevel(logging.DEBUG if args.debug else logging.INFO)
-    ch.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s: %(message)s", datefmt="%y-%m-%d %H:%M"))
+
+    class _ConsoleFormatter(logging.Formatter):
+        """Show level prefix only for WARNING and above; INFO lines get no tag."""
+        def format(self, record: logging.LogRecord) -> str:
+            ts = self.formatTime(record, self.datefmt)
+            if record.levelno >= logging.WARNING:
+                return f"[{ts}] {record.levelname}: {record.getMessage()}"
+            return f"[{ts}] {record.getMessage()}"
+
+    ch.setFormatter(_ConsoleFormatter(datefmt="%y-%m-%d %H:%M"))
     logger.addHandler(ch)
     if not args.clean:
         log_file = args.processing_dir / "processing.log"
@@ -289,6 +345,8 @@ def main() -> None:
     logger.info(f"Research dir: {args.research_dir}")
     if args.research_companies:
         logger.info(f"Research cos: {', '.join(args.research_companies)}")
+    if args.skip_research:
+        logger.info("Research:     skipped (IR materials provided manually)")
     if args.research_only:
         logger.info("Mode:         research-only")
     logger.info(f"Language:     {args.language}")
@@ -316,7 +374,10 @@ def main() -> None:
 
     # Research substage (R0–R4)
     args.research_dir.mkdir(parents=True, exist_ok=True)
-    run_research_substage(args, logger, prompts_dir)
+    if args.skip_research:
+        logger.info("Skipping Research substage (--skip-research)")
+    else:
+        run_research_substage(args, logger, prompts_dir)
     if args.research_only:
         elapsed = time.time() - t_total
         logger.info("=" * 60)

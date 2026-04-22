@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import shutil
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from core_support import (
     ARTICLE_PROMPT_TEXT_LIMIT,
@@ -29,6 +29,7 @@ from core_support import (
     _build_search_mode_instruction,
     _detect_pdf_converter,
     _qp,
+    browser_headers,
     call_claude,
     call_claude_with_files,
     chunk_file_list,
@@ -56,6 +57,7 @@ from core_support import (
     requests,
     sanitize_filename,
     save_original_pages,
+    is_too_many_redirects_error,
     trafilatura,
     truncate_text_for_prompt,
     unique_output_path,
@@ -66,6 +68,7 @@ from core_support import (
     validate_stage_4_selection,
     STAGE_4_PROFILE_MIN_CHARS,
     normalize_page_range,
+    normalize_citation_filename,
 )
 
 
@@ -73,6 +76,570 @@ from core_support import (
 
 _R0_DOCUMENT_TYPES = {"annual_report", "presentation", "press_release", "strategic_doc"}
 _R1_R2_DOCUMENT_TYPES = _R0_DOCUMENT_TYPES | {"other"}
+
+# ── R0 Company Metadata ──────────────────────────────────────────────────
+# Unified metadata table: market routing, known hosts, deterministic URLs,
+# SEC CIK, disclosure hints.  Entries are matched by substring against the
+# lowercased company name; longer patterns are checked first so that
+# "мтс банк" matches before "мтс".
+
+
+class _R0Meta:
+    """Lightweight container for per-company IR discovery metadata."""
+    __slots__ = ("market", "known_hosts", "issuer_type", "cik",
+                 "disclosure_hint", "deterministic_urls", "ir_pages")
+
+    def __init__(
+        self,
+        market: str,
+        known_hosts: list[str],
+        *,
+        issuer_type: str = "",
+        cik: str = "",
+        disclosure_hint: str = "",
+        deterministic_urls: list[str] | None = None,
+        ir_pages: list[str] | None = None,
+    ):
+        self.market = market
+        self.known_hosts = known_hosts
+        self.issuer_type = issuer_type
+        self.cik = cik
+        self.disclosure_hint = disclosure_hint
+        self.deterministic_urls = deterministic_urls or []
+        self.ir_pages = ir_pages or []
+
+
+# Entries keyed by lowercased name-substring.
+# IMPORTANT: iteration order matters — longer/more-specific keys first.
+_R0_COMPANY_META: dict[str, _R0Meta] = {}
+
+def _reg(patterns: list[str], meta: _R0Meta) -> None:
+    for p in patterns:
+        _R0_COMPANY_META[p] = meta
+
+# ── RU companies ──
+# Sources for URL patterns: _perf/26-3-31 Ресеч оптимизации стадии поиска IR документов.md
+_reg(["мтс банк", "mts bank"], _R0Meta(
+    "RU", ["mtsbank.ru"],
+    issuer_type="bank",
+    disclosure_hint="e-disclosure.ru (id=1285)",
+    deterministic_urls=[
+        # Research: transliterated names, stable path pattern
+        "https://mtsbank.ru/upload/static/o-banke/raskritie-informacii/year-reports/godovoj-otchet-mts-banka-{year}.pdf",
+    ],
+))
+_reg(["мтс", "mts"], _R0Meta(
+    "RU", ["ir.mts.ru", "mts.ru"],
+    issuer_type="telecom",
+    disclosure_hint="e-disclosure.ru",
+    deterministic_urls=[
+        # Research: stable content ID 10677 since 2017
+        "https://mts.ru/upload/contents/10677/Annual_Report_{year}.pdf",
+    ],
+))
+_reg(["сбербанк", "сбер", "sberbank", "sber"], _R0Meta(
+    "RU", ["shareholder.sberbank.com", "sberbank.com"],
+    issuer_type="bank",
+    disclosure_hint="e-disclosure.ru (id=3043)",
+    deterministic_urls=[
+        # Research: shareholder microsite, no WAF (main sberbank.com has WAF)
+        "https://shareholder.sberbank.com/AR{year_short}/files/download/Sberbank_AR_ESG_{year}_RUS.pdf",
+    ],
+))
+_reg(["kaspi", "каспи"], _R0Meta(
+    "Other", ["ir.kaspi.kz", "kaspi.kz"],
+    issuer_type="bank",
+    cik="0001985487",  # Research: dual-listed MOEX + NASDAQ (KSPI)
+    ir_pages=["https://ir.kaspi.kz/"],  # 80+ PDFs under /media/
+))
+_reg(["ozon", "озон"], _R0Meta(
+    "RU", ["ir.ozon.com", "corp.ozon.ru"],
+    issuer_type="ecommerce",
+    cik="0001822479",
+))
+_reg(["яндекс", "yandex"], _R0Meta(
+    "RU", ["ir.yandex.com", "yastatic.net"],
+    issuer_type="tech",
+    ir_pages=["https://ir.yandex.com/financial-releases"],
+))
+_reg(["vk", "вк"], _R0Meta(
+    "RU", ["vk.company", "corp.vkcdn.ru"],
+    issuer_type="tech",
+    ir_pages=["https://vk.company/ru/investors/reports/"],
+))
+_reg(["positive technologies", "позитив"], _R0Meta(
+    "RU", ["group.ptsecurity.com", "static.ptsecurity.com"],
+    issuer_type="tech",
+    ir_pages=["https://group.ptsecurity.com/en/investors/reports-and-results/"],
+))
+_reg(["x5", "х5"], _R0Meta(
+    "RU", ["x5.ru"],
+    issuer_type="retail",
+    ir_pages=["https://www.x5.ru/en/investors/results-and-reports/"],
+))
+_reg(["т-технологии", "t-technologies", "тинькофф", "tinkoff"], _R0Meta(
+    "RU", ["tbank.ru", "cdn.tbank.ru"],
+    issuer_type="bank",
+    # Research: UUID-based CDN urls, not predictable → search-first only
+))
+_reg(["headhunter", "хедхантер"], _R0Meta(
+    "RU", ["investor.hh.ru", "hh.ru"],
+    issuer_type="tech",
+    cik="0001770141",
+    # Research: Bitrix iblock hashes, not predictable → search-first only
+))
+
+# ── US / EU / Dual-listed ──
+_reg(["sap"], _R0Meta(
+    "EU", ["sap.com"],
+    issuer_type="tech",
+    cik="0001000184",
+    deterministic_urls=[
+        # Research: "Эталон known_host_rule: URL 100% предсказуем"
+        "https://www.sap.com/docs/download/investors/{year}/sap-{year}-integrated-report.pdf",
+        "https://www.sap.com/docs/download/investors/{year}/sap-{year}-annual-report-form-20f.pdf",
+    ],
+))
+_reg(["asml"], _R0Meta(
+    "EU", ["asml.com", "ourbrand.asml.com"],
+    issuer_type="semiconductor",
+    cik="0000937966",
+))
+_reg(["adyen"], _R0Meta(
+    "EU", ["adyen.com"],
+    issuer_type="fintech",
+))
+_reg(["amazon"], _R0Meta(
+    "US", ["ir.aboutamazon.com"],
+    issuer_type="ecommerce",
+    cik="0001018724",
+))
+_reg(["ebay"], _R0Meta(
+    "US", ["investors.ebayinc.com"],
+    issuer_type="ecommerce",
+    cik="0001065088",
+))
+_reg(["paypal"], _R0Meta(
+    "US", ["investor.pypl.com"],
+    issuer_type="fintech",
+    cik="0001633917",
+))
+_reg(["shopify"], _R0Meta(
+    "US", ["investors.shopify.com"],
+    issuer_type="ecommerce",
+    cik="0001594805",
+))
+_reg(["mercadolibre", "mercado libre"], _R0Meta(
+    "US", ["investor.mercadolibre.com"],
+    issuer_type="ecommerce",
+    cik="0001099590",
+))
+
+# Sort by key length descending so "мтс банк" matches before "мтс"
+_R0_COMPANY_META = dict(sorted(_R0_COMPANY_META.items(), key=lambda kv: -len(kv[0])))
+
+del _reg  # clean up module namespace
+
+# CDN domains that often host IR documents — used for scoring search results
+_R0_CDN_DOMAINS = frozenset([
+    "q4cdn.com", "yastatic.net", "corp.vkcdn.ru", "static.ptsecurity.com",
+    "cdn.tbank.ru", "ourbrand.asml.com",
+])
+
+# Filename tokens that signal high-value IR documents (for CDN scoring)
+_R0_HIGH_VALUE_TOKENS = frozenset([
+    "annual-report", "annual_report", "annualreport",
+    "10-k", "10k", "20-f", "20f",
+    "годовой-отчет", "годовой_отчет", "годовойотчет",
+    "investor-presentation", "investor_presentation",
+])
+
+
+def _r0_direct_document_filename(url: str, fallback: str) -> str:
+    parsed = urlparse(url)
+    url_basename = Path(unquote(parsed.path)).name
+    if url_basename.lower().endswith(".pdf") and len(url_basename) > 4:
+        filename = sanitize_filename(url_basename, max_len=120, fallback=fallback)
+    else:
+        params = parse_qs(parsed.query)
+        viewer_name = ""
+        for key in ("rfn", "filename", "name", "dfn", "file"):
+            values = params.get(key)
+            if values:
+                viewer_name = unquote(values[0])
+                break
+        filename = sanitize_filename(viewer_name or fallback, max_len=120, fallback=fallback)
+    if not filename.lower().endswith(".pdf"):
+        filename += ".pdf"
+    return filename
+
+
+def _r0_infer_document_type(text: str) -> str:
+    lowered = text.lower()
+    if any(token in lowered for token in ("annual report", "20-f", "20f", "10-k", "годовой отчет", "годовой отчёт")):
+        return "annual_report"
+    if any(token in lowered for token in ("presentation", "investor day", "strategy day", "презентац", "capital markets day")):
+        return "presentation"
+    if any(token in lowered for token in ("press release", "пресс-релиз", "results release")):
+        return "press_release"
+    return "strategic_doc"
+
+
+def _r0_is_direct_document_url(url: str) -> bool:
+    parsed = urlparse(url)
+    path = parsed.path.lower()
+    if path.endswith(".pdf"):
+        return True
+    if "docspreview" in path:
+        params = parse_qs(parsed.query)
+        for key in ("dfe", "pfe"):
+            if any(value.lower() == "pdf" for value in params.get(key, [])):
+                return True
+        return True
+    return False
+
+
+def _r0_merge_documents(existing: list[dict], new_docs: list[dict]) -> list[dict]:
+    """Merge two document lists, deduplicating by URL."""
+    seen_urls: set[str] = {doc.get("url", "") for doc in existing if doc.get("url")}
+    merged = list(existing)
+    for doc in new_docs:
+        url = doc.get("url", "")
+        if url and url not in seen_urls:
+            seen_urls.add(url)
+            merged.append(doc)
+    return merged
+
+
+def _r0_ddg_search_urls(
+    queries: list[str],
+    max_results: int,
+    logger: logging.Logger,
+    *,
+    validate_urls: bool = False,
+) -> list[dict]:
+    """Run DDG searches and return only direct document URLs (PDF / docspreview)."""
+    if DDGS is None:
+        return []
+    discovered: list[dict] = []
+    seen_urls: set[str] = set()
+    try:
+        with DDGS(timeout=30) as ddgs:
+            for query in queries:
+                try:
+                    results = list(ddgs.text(query, max_results=max_results))
+                except Exception as e:
+                    logger.debug(f"  R0 DDG error for '{query}': {e!r}")
+                    continue
+                for result in results:
+                    url = result.get("href", "") if isinstance(result, dict) else ""
+                    if not url or url in seen_urls or not _r0_is_direct_document_url(url):
+                        continue
+                    if validate_urls and requests is not None and not _r0_validate_url(url, logger):
+                        logger.debug(f"  R0 DDG rejected non-downloadable URL: {url}")
+                        continue
+                    seen_urls.add(url)
+                    title = result.get("title", "") if isinstance(result, dict) else ""
+                    body = result.get("body", "") if isinstance(result, dict) else ""
+                    text = " ".join(part for part in (title, body, unquote(url)) if part)
+                    filename = _r0_direct_document_filename(
+                        url,
+                        fallback=sanitize_filename(title or "", max_len=80, fallback="document") or "document",
+                    )
+                    discovered.append({
+                        "url": url,
+                        "filename": filename,
+                        "type": _r0_infer_document_type(text),
+                        "description": (title or body or "Discovered via DDG search").strip(),
+                    })
+                    if len(discovered) >= 6:
+                        return discovered
+    except Exception as e:
+        logger.debug(f"  R0 DDG unavailable: {e!r}")
+    return discovered
+
+
+def _r0_resolve_meta(company: str) -> _R0Meta | None:
+    """Match company name against the metadata table (longest-match-first)."""
+    company_lower = company.lower()
+    for pattern, meta in _R0_COMPANY_META.items():
+        if pattern in company_lower:
+            return meta
+    return None
+
+
+def _r0_validate_url(url: str, logger: logging.Logger, timeout: int = 10) -> bool:
+    """Probe a URL; return True only for URLs that resolve to PDF-like content."""
+    if requests is None:
+        return False
+    headers = browser_headers(url, accept_pdf=True)
+    try:
+        resp = requests.head(url, timeout=timeout, allow_redirects=True, headers=headers)
+        if resp.status_code == 200:
+            ct = resp.headers.get("content-type", "")
+            if "pdf" in ct or "octet-stream" in ct or url.lower().endswith(".pdf"):
+                return True
+        logger.debug(f"  R0 HEAD {url} → {resp.status_code}")
+    except Exception as e:
+        if is_too_many_redirects_error(e):
+            logger.debug(f"  R0 HEAD redirect loop {url}")
+        else:
+            logger.debug(f"  R0 HEAD error {url}: {e!r}")
+
+    try:
+        get_headers = dict(headers)
+        get_headers["Range"] = "bytes=0-0"
+        with requests.get(url, timeout=timeout, allow_redirects=True, headers=get_headers, stream=True) as resp:
+            if resp.status_code in (200, 206):
+                ct = resp.headers.get("content-type", "")
+                if "pdf" in ct or "octet-stream" in ct or url.lower().endswith(".pdf"):
+                    return True
+            logger.debug(f"  R0 GET {url} → {resp.status_code}")
+    except Exception as e:
+        if is_too_many_redirects_error(e):
+            logger.debug(f"  R0 GET redirect loop {url}")
+        else:
+            logger.debug(f"  R0 GET error {url}: {e!r}")
+    return False
+
+
+def _r0_deterministic_check(
+    meta: _R0Meta, company: str, logger: logging.Logger,
+) -> list[dict]:
+    """Try deterministic URL templates from metadata; validate with HEAD."""
+    import datetime
+    current_year = datetime.date.today().year
+    docs: list[dict] = []
+    for tmpl in meta.deterministic_urls:
+        for year in (current_year, current_year - 1):
+            url = tmpl.format(year=year, year_short=str(year)[2:], company=company)
+            logger.debug(f"  R0 deterministic: trying {url}")
+            if _r0_validate_url(url, logger):
+                filename = _r0_direct_document_filename(url, fallback=f"{company}_{year}.pdf")
+                text = f"{company} {year} {url}"
+                docs.append({
+                    "url": url,
+                    "filename": filename,
+                    "type": _r0_infer_document_type(text),
+                    "description": f"Deterministic rule: {Path(url).name}",
+                })
+                logger.info(f"  R0 deterministic: validated {filename}")
+                if len(docs) >= 3:
+                    return docs
+    return docs
+
+
+def _r0_known_host_search(
+    company: str, meta: _R0Meta | None, args: Namespace, logger: logging.Logger,
+) -> list[dict]:
+    """Targeted DDG search on known IR domains from metadata."""
+    if meta is None or not meta.known_hosts:
+        return []
+    logger.debug(f"  R0 known-host: domains {meta.known_hosts} for '{company}'")
+    queries: list[str] = []
+    for domain in meta.known_hosts:
+        queries.append(f'site:{domain} {company} annual report pdf')
+        queries.append(f'site:{domain} {company} investor presentation pdf')
+    max_results = max(getattr(args, "search_results_per_query", 5), 5)
+    docs = _r0_ddg_search_urls(queries, max_results, logger, validate_urls=True)
+    if docs:
+        logger.info(f"  R0 known-host: found {len(docs)} document(s) via targeted search")
+    return docs
+
+
+def _r0_market_specific_search(
+    company: str, meta: _R0Meta | None, args: Namespace, logger: logging.Logger,
+) -> list[dict]:
+    """Search market-specific aggregators based on metadata (not cyrillic heuristic)."""
+    queries: list[str] = []
+    market = meta.market if meta else ""
+
+    if market == "RU":
+        for domain in ("e-disclosure.ru", "disclosure.moex.com"):
+            queries.append(f'site:{domain} {company} pdf')
+    elif market in ("US", "EU"):
+        if meta and meta.cik:
+            queries.append(f'site:sec.gov "{company}" 10-K pdf')
+        queries.append(f'site:q4cdn.com "{company}" annual report pdf')
+    else:
+        # Unknown market: try both directions
+        queries.append(f'site:sec.gov "{company}" 10-K pdf')
+        queries.append(f'site:e-disclosure.ru {company} pdf')
+
+    if not queries:
+        return []
+    max_results = max(getattr(args, "search_results_per_query", 5), 5)
+    docs = _r0_ddg_search_urls(queries, max_results, logger, validate_urls=True)
+    if docs:
+        logger.info(f"  R0 market-specific: found {len(docs)} document(s)")
+    return docs
+
+
+def _r0_sec_search(
+    meta: _R0Meta | None, company: str, logger: logging.Logger,
+) -> list[dict]:
+    """Query SEC EDGAR for filings if CIK is known."""
+    if not meta or not meta.cik or requests is None:
+        return []
+    cik_padded = meta.cik.lstrip("0").zfill(10)
+    url = f"https://data.sec.gov/submissions/CIK{cik_padded}.json"
+    logger.debug(f"  R0 SEC: fetching {url}")
+    try:
+        resp = requests.get(url, timeout=15,
+                            headers={"User-Agent": "StrategyResearchCoPilot/2.0 (research@example.com)"})
+        if resp.status_code != 200:
+            logger.debug(f"  R0 SEC: {resp.status_code} for CIK {meta.cik}")
+            return []
+        data = resp.json()
+        recent = data.get("filings", {}).get("recent", {})
+        forms = recent.get("form", [])
+        accessions = recent.get("accessionNumber", [])
+        primary_docs = recent.get("primaryDocument", [])
+        # Also try SEC CloudFront for direct PDF access
+        cik_int = int(cik_padded)
+        docs: list[dict] = []
+        for i, form in enumerate(forms):
+            if form not in ("10-K", "20-F", "10-Q", "8-K"):
+                continue
+            if i >= len(accessions) or i >= len(primary_docs):
+                break
+            acc_raw = accessions[i]
+            acc = acc_raw.replace("-", "")
+            doc_name = primary_docs[i]
+            # Only accept direct PDF documents, NOT HTML filing pages.
+            # HTML filings (10-K.htm etc.) break the R0 invariant of returning
+            # downloadable document URLs.
+            if not doc_name.lower().endswith(".pdf"):
+                # Try SEC CloudFront as a PDF alternative for HTML filings
+                cf_url = (
+                    f"https://d18rn0p25nwr6d.cloudfront.net/"
+                    f"CIK-{meta.cik}/{acc_raw}/{doc_name.rsplit('.', 1)[0]}.pdf"
+                )
+                logger.debug(f"  R0 SEC: skipping HTML filing {doc_name}, trying CloudFront PDF")
+                if _r0_validate_url(cf_url, logger, timeout=8):
+                    filing_url = cf_url
+                else:
+                    continue
+            else:
+                filing_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc}/{doc_name}"
+            filename = _r0_direct_document_filename(
+                filing_url, fallback=f"{company}_{form}_{i}.pdf"
+            )
+            docs.append({
+                "url": filing_url,
+                "filename": filename,
+                "type": "annual_report" if form in ("10-K", "20-F") else "press_release",
+                "description": f"SEC EDGAR {form} filing",
+            })
+            if len(docs) >= 3:
+                break
+        if docs:
+            logger.info(f"  R0 SEC: found {len(docs)} filing(s) for CIK {meta.cik}")
+        return docs
+    except Exception as e:
+        logger.debug(f"  R0 SEC error: {e!r}")
+        return []
+
+
+def _r0_parse_ir_pages(
+    meta: _R0Meta | None, company: str, logger: logging.Logger,
+) -> list[dict]:
+    """Fetch known IR pages (SSR-only) and extract direct PDF links."""
+    if not meta or not meta.ir_pages or requests is None:
+        return []
+    docs: list[dict] = []
+    seen_urls: set[str] = set()
+    for page_url in meta.ir_pages:
+        logger.debug(f"  R0 IR-page: fetching {page_url}")
+        try:
+            resp = requests.get(page_url, timeout=15,
+                                headers={"User-Agent": "Mozilla/5.0"})
+            if resp.status_code != 200:
+                logger.debug(f"  R0 IR-page: {resp.status_code} for {page_url}")
+                continue
+            html = resp.text
+            if len(html) < 500 or html.count("<script") > html.count("<a "):
+                logger.debug(f"  R0 IR-page: likely SPA, skipping {page_url}")
+                continue
+            # Extract PDF links from HTML
+            for match in re.finditer(r'href=["\']([^"\']*\.pdf[^"\']*)["\']', html, re.IGNORECASE):
+                href = match.group(1)
+                if href.startswith("/"):
+                    parsed_page = urlparse(page_url)
+                    href = f"{parsed_page.scheme}://{parsed_page.netloc}{href}"
+                if href in seen_urls:
+                    continue
+                if not _r0_validate_url(href, logger):
+                    logger.debug(f"  R0 IR-page rejected non-downloadable URL: {href}")
+                    continue
+                seen_urls.add(href)
+                filename = _r0_direct_document_filename(href, fallback=f"{company}_ir_doc.pdf")
+                text = f"{company} {href}"
+                docs.append({
+                    "url": href,
+                    "filename": filename,
+                    "type": _r0_infer_document_type(text),
+                    "description": f"Found on IR page: {page_url}",
+                })
+                if len(docs) >= 6:
+                    return docs
+        except Exception as e:
+            logger.debug(f"  R0 IR-page error for {page_url}: {e!r}")
+    if docs:
+        logger.info(f"  R0 IR-page: extracted {len(docs)} PDF link(s)")
+    return docs
+
+
+def _r0_score_and_sort(documents: list[dict]) -> list[dict]:
+    """Score and sort documents: CDN domains and high-value filenames rank higher."""
+    def _score(doc: dict) -> int:
+        url = doc.get("url", "").lower()
+        score = 0
+        parsed = urlparse(url)
+        host = parsed.netloc
+        # Boost known CDN / IR domains
+        for cdn in _R0_CDN_DOMAINS:
+            if cdn in host:
+                score += 10
+                break
+        # Boost high-value filename tokens
+        path_lower = unquote(parsed.path).lower().replace(" ", "-")
+        for token in _R0_HIGH_VALUE_TOKENS:
+            if token in path_lower:
+                score += 5
+                break
+        # Boost direct PDF over viewer URLs
+        if url.endswith(".pdf"):
+            score += 3
+        # Boost by document type
+        doc_type = doc.get("type", "")
+        if doc_type == "annual_report":
+            score += 4
+        elif doc_type == "presentation":
+            score += 2
+        return score
+
+    return sorted(documents, key=_score, reverse=True)
+
+
+def _r0_search_fallback_documents(company: str, args: Namespace, logger: logging.Logger) -> list[dict]:
+    """General DDG search for direct IR document URLs (broad queries)."""
+    company_ascii = re.sub(r"[^A-Za-z0-9]+", " ", company).strip().split()
+    site_token = company_ascii[0].lower() if company_ascii else ""
+    queries = [
+        f'{company} annual report pdf',
+        f'{company} investor presentation pdf',
+        f'{company} financial results pdf',
+        f'{company} годовой отчет pdf',
+        f'{company} презентация для инвесторов pdf',
+    ]
+    if site_token:
+        queries.extend([
+            f'site:ir.{site_token}.com {company} pdf',
+            f'site:ir.{site_token}.com/docspreview {company} pdf',
+        ])
+    max_results = max(getattr(args, "search_results_per_query", 5), 5)
+    return _r0_ddg_search_urls(queries, max_results, logger, validate_urls=True)
 
 
 def stage_r0_discover_ir(
@@ -82,7 +649,18 @@ def stage_r0_discover_ir(
     logger: logging.Logger,
     prompts_dir: Path,
 ) -> list[Path]:
-    """Use Claude + WebSearch to find and download IR materials (Stage R0)."""
+    """Discover and download IR materials (Stage R0).
+
+    Deterministic-first pipeline:
+      0. Manual override (--ir-pdf-url / --ir-url / --ir-domain)
+      1. Deterministic URL builders + HEAD validation
+      2. Known host rules (targeted DDG on known IR domains)
+      3. General DDG search (broad PDF queries)
+      4. Market-specific sources (SEC API, q4cdn, RU disclosure)
+      5. IR page parse (SSR pages only)
+      6. CDN-aware scoring / ranking
+      7. Short Claude fallback (only if < 3 docs, with short timeout)
+    """
     pdf_dir = company_dir / "pdf"
     pdf_dir.mkdir(parents=True, exist_ok=True)
 
@@ -92,38 +670,141 @@ def stage_r0_discover_ir(
         for p in args.workdir.glob("*.pdf"):
             workdir_pdfs[p.name] = p
 
-    template = load_prompt("research_discover_ir", prompts_dir)
-    context = context_block(args)
-    lang_instr = lang_suffix(args.language)
+    meta = _r0_resolve_meta(company)
+    if meta:
+        logger.info(f"  R0 meta: market={meta.market}, hosts={meta.known_hosts}"
+                     f"{', cik=' + meta.cik if meta.cik else ''}")
+    else:
+        logger.info(f"  R0 meta: no metadata match for '{company}'")
 
-    prompt = template.format(
-        company=company,
-        context=context,
-        language_instruction=lang_instr,
-    )
+    min_docs_for_skip_claude = 3
+    documents: list[dict] = []
+    decision_log: list[str] = []
 
-    _effort, _model = _qp(args, "research")
-    response = call_claude(
-        prompt,
-        model=_model,
-        timeout=args.timeout,
-        logger=logger,
-        allowed_tools=["WebSearch", "WebFetch"],
-        effort=_effort,
-    )
-    if not response:
-        logger.warning(f"  R0: Claude returned no results for {company}")
-        return list(pdf_dir.glob("*.pdf"))
+    # ── Step 0: Manual override ──
+    ir_pdf_url = getattr(args, "ir_pdf_url", None)
+    ir_url = getattr(args, "ir_url", None)
+    ir_domain = getattr(args, "ir_domain", None)
 
-    documents = extract_json_from_response(response)
-    if not isinstance(documents, list):
-        logger.warning(f"  R0: Invalid JSON from Claude for {company}")
-        return list(pdf_dir.glob("*.pdf"))
+    if ir_pdf_url:
+        decision_log.append(f"override: --ir-pdf-url={ir_pdf_url}")
+        filename = _r0_direct_document_filename(ir_pdf_url, fallback=f"{company}_override.pdf")
+        documents.append({
+            "url": ir_pdf_url,
+            "filename": filename,
+            "type": _r0_infer_document_type(ir_pdf_url),
+            "description": "Manual override via --ir-pdf-url",
+        })
+        logger.info(f"  R0 override: using --ir-pdf-url {ir_pdf_url}")
+
+    if ir_url and not documents:
+        decision_log.append(f"override: --ir-url={ir_url}")
+        logger.info(f"  R0 override: parsing --ir-url {ir_url}")
+        override_meta = _R0Meta("", [], ir_pages=[ir_url])
+        page_docs = _r0_parse_ir_pages(override_meta, company, logger)
+        documents = _r0_merge_documents(documents, page_docs)
+
+    if ir_domain and not documents:
+        decision_log.append(f"override: --ir-domain={ir_domain}")
+        logger.info(f"  R0 override: searching --ir-domain {ir_domain}")
+        override_meta = _R0Meta("", [ir_domain])
+        host_docs = _r0_known_host_search(company, override_meta, args, logger)
+        documents = _r0_merge_documents(documents, host_docs)
+
+    # ── Step 1: Deterministic URL builders + HEAD validation ──
+    if len(documents) < min_docs_for_skip_claude and meta and meta.deterministic_urls:
+        det_docs = _r0_deterministic_check(meta, company, logger)
+        documents = _r0_merge_documents(documents, det_docs)
+        decision_log.append(f"deterministic: {len(det_docs)} validated")
+        if len(documents) >= min_docs_for_skip_claude:
+            decision_log.append("deterministic sufficient → skip remaining steps")
+
+    # ── Step 2: Known host rules (targeted DDG on known IR domains) ──
+    if len(documents) < min_docs_for_skip_claude:
+        host_docs = _r0_known_host_search(company, meta, args, logger)
+        documents = _r0_merge_documents(documents, host_docs)
+        decision_log.append(f"known-host: {len(host_docs)} found")
+
+    # ── Step 3: General DDG search (broad PDF queries) ──
+    if len(documents) < min_docs_for_skip_claude:
+        ddg_docs = _r0_search_fallback_documents(company, args, logger)
+        documents = _r0_merge_documents(documents, ddg_docs)
+        decision_log.append(f"ddg-broad: {len(ddg_docs)} found")
+
+    # ── Step 4: Market-specific sources (SEC API, q4cdn, disclosure) ──
+    if len(documents) < min_docs_for_skip_claude:
+        market_docs = _r0_market_specific_search(company, meta, args, logger)
+        documents = _r0_merge_documents(documents, market_docs)
+        decision_log.append(f"market-specific: {len(market_docs)} found")
+
+    # ── Step 4b: SEC EDGAR API (if CIK known) ──
+    if len(documents) < min_docs_for_skip_claude:
+        sec_docs = _r0_sec_search(meta, company, logger)
+        documents = _r0_merge_documents(documents, sec_docs)
+        decision_log.append(f"sec-api: {len(sec_docs)} found")
+
+    # ── Step 5: IR page parse (SSR pages only) ──
+    if len(documents) < min_docs_for_skip_claude:
+        page_docs = _r0_parse_ir_pages(meta, company, logger)
+        documents = _r0_merge_documents(documents, page_docs)
+        decision_log.append(f"ir-page-parse: {len(page_docs)} found")
+
+    # ── Step 6: CDN-aware scoring / ranking ──
+    if documents:
+        documents = _r0_score_and_sort(documents)
+
+    # ── Step 7: Short Claude fallback (only if < 3 docs) ──
+    if len(documents) < min_docs_for_skip_claude:
+        deterministic_count = len(documents)
+        decision_log.append(
+            f"escalating to Claude: {deterministic_count} deterministic doc(s) < {min_docs_for_skip_claude}"
+        )
+        logger.info(
+            f"  R0: deterministic search found {deterministic_count} doc(s), "
+            f"escalating to Claude fallback"
+        )
+        template = load_prompt("research_discover_ir", prompts_dir)
+        context = context_block(args)
+        lang_instr = lang_suffix(args.language)
+        prompt = template.format(
+            company=company,
+            context=context,
+            language_instruction=lang_instr,
+        )
+        _effort, _model = _qp(args, "research")
+        r0_timeout = getattr(args, "r0_claude_timeout", 120)
+        response = call_claude(
+            prompt,
+            model=_model,
+            timeout=r0_timeout,
+            logger=logger,
+            allowed_tools=["WebSearch", "WebFetch"],
+            effort=_effort,
+        )
+        if not response:
+            logger.warning(f"  R0: Claude returned no results for {company}")
+            decision_log.append("claude: no results")
+        else:
+            parsed_documents = extract_json_from_response(response)
+            if not isinstance(parsed_documents, list):
+                logger.warning(f"  R0: Invalid JSON from Claude for {company}")
+                decision_log.append("claude: invalid JSON")
+            else:
+                claude_docs = [doc for doc in parsed_documents if isinstance(doc, dict)]
+                documents = _r0_merge_documents(documents, claude_docs)
+                decision_log.append(f"claude: {len(claude_docs)} found")
+    else:
+        decision_log.append(
+            f"skipping Claude: {len(documents)} deterministic doc(s) >= {min_docs_for_skip_claude}"
+        )
+
+    # ── Decision tree log ──
+    logger.info(f"  R0 decision tree: {' → '.join(decision_log)}")
 
     downloaded: list[Path] = []
     valid_documents = [doc for doc in documents if isinstance(doc, dict)]
     if len(valid_documents) > 6:
-        logger.warning(f"  R0: Claude returned {len(valid_documents)} documents, truncating to 6")
+        logger.warning(f"  R0: discovered {len(valid_documents)} documents, truncating to 6")
 
     for doc in valid_documents[:6]:
         if not isinstance(doc, dict):
@@ -139,14 +820,7 @@ def stage_r0_discover_ir(
             if not url:
                 logger.info(f"  R0: Manual download needed: {desc}")
             continue
-        # Prefer original filename from URL; fall back to Claude-generated name
-        url_basename = Path(unquote(urlparse(url).path)).name
-        if url_basename.lower().endswith(".pdf") and len(url_basename) > 4:
-            filename = sanitize_filename(url_basename, max_len=120, fallback=filename)
-        else:
-            filename = sanitize_filename(filename, max_len=120, fallback="document.pdf")
-        if not filename.lower().endswith(".pdf"):
-            filename += ".pdf"
+        filename = _r0_direct_document_filename(url, fallback=filename)
         pdf_path = pdf_dir / filename
         if pdf_path.exists():
             logger.info(f"  Already cached: {filename}")
@@ -171,12 +845,43 @@ def stage_r0_discover_ir(
                 is_official=True,
             )
 
+    if valid_documents and not downloaded:
+        logger.warning("  R0: discovered candidate IR documents, but none were downloadable")
+
     # Include any manually placed PDFs
     for p in sorted(pdf_dir.glob("*.pdf")):
         if p not in downloaded:
             downloaded.append(p)
 
+    # Log discovered IR materials
+    if downloaded:
+        logger.info(f"  R0: Found {len(downloaded)} IR document(s) for {company}:")
+        for p in downloaded:
+            logger.info(f"      \u2022 {p.name}")
+
     return downloaded
+
+
+def _quick_relevance_check(pdf_path: Path, company_name: str, logger: logging.Logger) -> bool:
+    """Fast heuristic: extract text from the first page and check if company name is mentioned."""
+    try:
+        import fitz  # PyMuPDF
+
+        with fitz.open(pdf_path) as doc:
+            if len(doc) == 0:
+                return True  # empty PDF — let downstream handle it
+            text = doc[0].get_text().lower()
+            # Check for the full company name and individual significant words (≥4 chars)
+            name_lower = company_name.lower()
+            if name_lower in text:
+                return True
+            tokens = [t for t in name_lower.split() if len(t) >= 4]
+            if tokens and any(t in text for t in tokens):
+                return True
+            return False
+    except Exception as e:
+        logger.debug(f"  Quick relevance check failed for {pdf_path.name}: {e}")
+        return True  # on error, assume relevant to avoid false negatives
 
 
 def stage_r1_r2_classify_and_pages(
@@ -185,6 +890,7 @@ def stage_r1_r2_classify_and_pages(
     args: Namespace,
     logger: logging.Logger,
     prompts_dir: Path,
+    company_name: str = "",
 ) -> list[dict]:
     """Classify documents and determine relevant page ranges (Stages R1–R2).
 
@@ -194,6 +900,7 @@ def stage_r1_r2_classify_and_pages(
     context = context_block(args)
     lang_instr = lang_suffix(args.language)
     md_dir.mkdir(parents=True, exist_ok=True)
+    company = company_name or args.company
 
     plan: list[dict] = []
 
@@ -214,8 +921,11 @@ def stage_r1_r2_classify_and_pages(
             plan.append({"pdf": pdf_path, "md": md_path, "page_range": "1-999", "cached": False})
             continue
 
-        # Short documents: convert entirely
+        # Short documents: quick relevance check, then convert entirely
         if total_pages <= 30:
+            if company and not _quick_relevance_check(pdf_path, company, logger):
+                logger.warning(f"  R1: Skipping irrelevant document (not about '{company}'): {pdf_path.name}")
+                continue
             logger.info(f"  R1: Short document ({total_pages} pages), converting all: {pdf_path.name}")
             plan.append({"pdf": pdf_path, "md": md_path, "page_range": f"1-{total_pages}", "cached": False})
             continue
@@ -228,6 +938,7 @@ def stage_r1_r2_classify_and_pages(
             context=context,
             preview_pages=preview_pages,
             language_instruction=lang_instr,
+            company=company,
         )
 
         _effort, _model = _qp(args, "relevance")
@@ -249,6 +960,13 @@ def stage_r1_r2_classify_and_pages(
         if not isinstance(classification, dict):
             logger.warning(f"  R2: Invalid classification JSON for {pdf_path.name}, converting all")
             plan.append({"pdf": pdf_path, "md": md_path, "page_range": f"1-{total_pages}", "cached": False})
+            continue
+
+        if classification.get("relevant") is False:
+            rationale = classification.get("rationale", "")
+            logger.warning(f"  R2: Skipping irrelevant document (not about '{company}'): {pdf_path.name}")
+            if rationale:
+                logger.info(f"      Reason: {rationale}")
             continue
 
         if classification.get("convert_all", False):
@@ -311,7 +1029,7 @@ def stage_r3_convert(
         return converted
 
     model = args.model or "sonnet"
-    r3_workers = min(len(to_convert), getattr(args, "research_workers", 2))
+    r3_workers = min(len(to_convert), getattr(args, "research_workers", 2), 2)
 
     def _convert_one(item: dict) -> Path | None:
         return convert_pdf_pages(
@@ -468,7 +1186,7 @@ def run_research_substage(
 
         # R1-R2: Classify and determine page ranges (PDF-backed files only)
         logger.info("  Stages R1-R2: Classify documents & determine page ranges")
-        plan = stage_r1_r2_classify_and_pages(pdf_files, md_dir, args, logger, prompts_dir)
+        plan = stage_r1_r2_classify_and_pages(pdf_files, md_dir, args, logger, prompts_dir, company_name=company_name)
 
         # R3: Convert
         logger.info("  Stage R3: PDF -> MD conversion")
@@ -622,7 +1340,7 @@ def _postprocess_citations(text: str, logger: logging.Logger, language: str = "e
             clean_ref = re.sub(r",?\s*(DIRECT|INDIRECT|DECLARED|SUPPORTED|INFERRED)\s*", "", src_content, flags=re.IGNORECASE).strip()
             # Split "file.md, стр. 5 / строки 10-20" into filename and location
             parts = re.split(r",\s*", clean_ref, maxsplit=1)
-            filename_part = parts[0].strip()
+            filename_part = normalize_citation_filename(parts[0].strip())
             location_part = parts[1].strip() if len(parts) > 1 else ""
             # Format: `filename.md`, стр. X — matching Stage 7 parser expectations
             if location_part:
@@ -642,6 +1360,127 @@ def _postprocess_citations(text: str, logger: logging.Logger, language: str = "e
         result = result.rstrip() + "\n" + "\n".join(fn_definitions) + "\n"
 
     return result
+
+
+def _allowed_citation_filenames(materials: list[Path], workdir: Path) -> set[str]:
+    aliases: set[str] = set()
+    for path in materials:
+        aliases.add(path.name)
+        try:
+            aliases.add(path.relative_to(workdir).as_posix())
+        except ValueError:
+            pass
+    return aliases
+
+
+def _select_citation_repair_materials(draft: str, materials: list[Path], workdir: Path) -> list[Path]:
+    alias_to_path: dict[str, Path] = {}
+    for path in materials:
+        alias_to_path[path.name.lower()] = path
+        try:
+            alias_to_path[path.relative_to(workdir).as_posix().lower()] = path
+        except ValueError:
+            pass
+
+    cited: list[Path] = []
+    seen: set[Path] = set()
+    for raw_name in re.findall(r"`([^`]+\.md)`", draft):
+        cleaned = raw_name.strip().replace("\\", "/").strip("/").lower()
+        candidate = alias_to_path.get(cleaned) or alias_to_path.get(normalize_citation_filename(raw_name).lower())
+        if candidate and candidate not in seen:
+            cited.append(candidate)
+            seen.add(candidate)
+    return cited or materials
+
+
+def _repair_citation_artifact(
+    draft: str,
+    *,
+    args: Namespace,
+    logger: logging.Logger,
+    materials: list[Path],
+    require_evidence: bool = False,
+) -> tuple[str, bool, list[str]]:
+    allowed_filenames = _allowed_citation_filenames(materials, args.workdir)
+    citations_ok, citation_issues = validate_citation_artifact(
+        draft,
+        require_evidence=require_evidence,
+        allowed_filenames=allowed_filenames,
+    )
+    if citations_ok:
+        return draft, True, []
+
+    no_footnotes = any("no footnote references found" in issue for issue in citation_issues)
+    repairable = any(
+        "unknown markdown filename" in issue
+        or "missing page/slide/line location" in issue
+        or "missing an evidence marker" in issue
+        or "no footnote references found" in issue
+        for issue in citation_issues
+    )
+    if not repairable:
+        return draft, False, citation_issues
+
+    repair_materials = _select_citation_repair_materials(draft, materials, args.workdir)
+    if no_footnotes and not repair_materials:
+        repair_materials = materials[:10]
+    logger.info(
+        f"  Citation repair: retrying with {len(repair_materials)} source file(s) after {len(citation_issues)} validation issue(s)"
+    )
+    evidence_rule = (
+        "- preserve or add exactly one evidence marker per footnote: [DECLARED], [SUPPORTED], or [INFERRED]\n"
+        if require_evidence
+        else ""
+    )
+    if no_footnotes:
+        repair_prompt = (
+            f"Add footnote citations to this markdown note about {args.company}.\n\n"
+            "The document has NO footnote references — you MUST add them.\n\n"
+            "Return the FULL markdown document with these changes:\n"
+            "1. Add `[^N]` markers after every factual claim, figure, or metric in the body text\n"
+            "2. Add a `## Sources` section at the end with footnote definitions\n"
+            "3. Each footnote definition MUST reference the **exact source filename** from the file listing\n"
+            "4. Include a concrete location: `стр. X`, `слайд Y`, or `строки A-B`\n"
+            "5. Format: `[^N]: \\`filename.md\\`, стр. X / строки Y–Z — краткое описание`\n"
+            f"{evidence_rule}"
+            "6. Convert any existing `[SRC: ...]` tags into proper `[^N]` footnotes\n"
+            "7. Keep ALL body text and section structure intact — do not shorten or summarize\n\n"
+            f"Draft markdown:\n\n{draft}"
+        )
+    else:
+        repair_prompt = (
+            f"Repair the citations in this markdown note about {args.company}.\n\n"
+            "Return the FULL corrected markdown document.\n"
+            "Keep all body text and section structure intact.\n"
+            "Rewrite footnote definitions conservatively so that every footnote:\n"
+            "- cites only exact markdown basenames from the source file list\n"
+            "- includes a concrete location: `стр. X`, `слайд Y`, or `строки A-B`\n"
+            "- uses line numbers for web articles when no page/slide marker exists\n"
+            f"{evidence_rule}"
+            "- does not invent unsupported facts or sources\n\n"
+            "If a footnote already has correct content, keep it.\n\n"
+            f"Draft markdown:\n\n{draft}"
+        )
+    repaired = call_claude_with_files(
+        repair_prompt,
+        repair_materials,
+        args.model or "sonnet",
+        args.timeout,
+        logger,
+        effort="medium",
+    )
+    if not repaired:
+        return draft, False, citation_issues
+
+    repaired = _postprocess_citations(repaired, logger, language=args.language)
+    citations_ok, repaired_issues = validate_citation_artifact(
+        repaired,
+        require_evidence=require_evidence,
+        allowed_filenames=allowed_filenames,
+    )
+    if citations_ok:
+        return repaired, True, []
+    return repaired, False, repaired_issues
 
 
 def _two_pass_or_direct(
@@ -676,15 +1515,37 @@ def _two_pass_or_direct(
 
     logger.info("Large material set — two-pass processing")
     chunks = chunk_file_list(materials, args.chunk_size)
-    extracts: list[str] = []
     _eff_extract, _mod_extract = _qp(args, extract_task)
-    for i, chunk in enumerate(chunks, 1):
-        logger.info(f"  Pass 1 — chunk {i}/{len(chunks)}")
-        resp = call_claude_with_files(
-            extract_prompt, chunk, _mod_extract, args.timeout, logger, effort=_eff_extract,
-        )
-        if resp:
-            extracts.append(resp)
+    pass1_workers = min(len(chunks), args.pass1_workers)
+
+    if pass1_workers <= 1:
+        extracts: list[str] = []
+        for i, chunk in enumerate(chunks, 1):
+            logger.info(f"  Pass 1 — chunk {i}/{len(chunks)}")
+            resp = call_claude_with_files(
+                extract_prompt, chunk, _mod_extract, args.timeout, logger, effort=_eff_extract,
+            )
+            if resp:
+                extracts.append(resp)
+    else:
+        logger.info(f"  Pass 1 — {len(chunks)} chunks with {pass1_workers} parallel workers")
+        extracts_indexed: list[tuple[int, str]] = []
+
+        def _extract_chunk(idx_chunk: tuple[int, list[Path]]) -> tuple[int, str | None]:
+            idx, chunk = idx_chunk
+            logger.info(f"  Pass 1 — chunk {idx}/{len(chunks)}")
+            resp = call_claude_with_files(
+                extract_prompt, chunk, _mod_extract, args.timeout, logger, effort=_eff_extract,
+            )
+            return idx, resp
+
+        with ThreadPoolExecutor(max_workers=pass1_workers) as pool:
+            futures = {pool.submit(_extract_chunk, (i, ch)): i for i, ch in enumerate(chunks, 1)}
+            for future in as_completed(futures):
+                idx, resp = future.result()
+                if resp:
+                    extracts_indexed.append((idx, resp))
+        extracts = [text for _, text in sorted(extracts_indexed)]
 
     combined = _reduce_extracts_to_fit_context(
         extracts, args, logger,
@@ -1137,19 +1998,37 @@ def stage_4_people_profiles(args: Namespace, logger: logging.Logger, prompts_dir
     )
 
     _effort, _model = _qp(args, "select")
-    response = call_claude_with_files(select_prompt, [org_file], _model, args.timeout, logger, effort=_effort)
-    if not response:
-        logger.error("Failed to identify key people")
-        return None
+    people: list[dict] = []
+    for attempt in range(2):
+        response = call_claude_with_files(select_prompt, [org_file], _model, args.timeout, logger, effort=_effort)
+        if not response:
+            if attempt == 0:
+                logger.warning("Selection attempt 1 returned no response, retrying...")
+                continue
+            logger.error("Failed to identify key people")
+            return None
 
-    people = extract_json_from_response(response)
-    if not isinstance(people, list):
-        logger.error("Invalid JSON for people list")
-        return None
-    people = [p for p in people if isinstance(p, dict) and p.get("name") and p.get("position")]
-    if not validate_stage_4_selection(people):
-        logger.error("Stage 4 selection payload does not match the expected contract")
-        return None
+        parsed = extract_json_from_response(response)
+        if not isinstance(parsed, list):
+            if attempt == 0:
+                logger.warning("Selection attempt 1 returned invalid JSON, retrying...")
+                continue
+            logger.error("Invalid JSON for people list")
+            return None
+        people = [p for p in parsed if isinstance(p, dict) and p.get("name") and p.get("position")]
+        if validate_stage_4_selection(people):
+            break
+        if attempt == 0:
+            logger.warning(
+                f"Selection attempt 1: got {len(people)} people (need 2-10), retrying..."
+            )
+            people = []
+        else:
+            logger.error(
+                "Stage 4 selection payload does not match the expected contract"
+                f" (got {len(people)} people, need 2-10)"
+            )
+            return None
 
     logger.info(f"Identified {len(people)} key executives")
     people_dir = args.workdir / DIR_MATERIALS / DIR_PEOPLE
@@ -1172,36 +2051,46 @@ def stage_4_people_profiles(args: Namespace, logger: logging.Logger, prompts_dir
     # language instruction that translates content but keeps headings in English.
     lang_instr = lang_suffix_preserve_headings(args.language)
     context = context_block(args)
-    use_web = not args.skip_search
+    web_allowed = not args.skip_search
+    min_local_files_for_no_web = args.stage4_min_local_files
     profile_timeout = min(args.timeout, 300)
 
-    for i, person in enumerate(people, 1):
+    _eff_profile, _mod_profile = _qp(args, "profile")
+
+    def _process_person(i: int, person: dict) -> Path | None:
         name = person.get("name", "")
         position = person.get("position", "")
         if not name:
-            continue
+            return None
 
         logger.info(f"  [{i}/{len(people)}] {name} — {position}")
 
         # Select materials relevant to this person: org structure + files mentioning their name.
         name_lower = name.lower()
         name_parts = [part.lower() for part in name.split() if len(part) > 2]
-        person_files = [org_file]
+        targeted_files = [org_file]
         other_files = []
         for p, text in _material_texts.items():
             text_lower = text.lower()
             if name_lower in text_lower or any(part in text_lower for part in name_parts):
-                person_files.append(p)
+                targeted_files.append(p)
             else:
                 other_files.append(p)
+
+        # Decide web search: escalate only when few targeted local files found.
+        use_web = web_allowed and len(targeted_files) < min_local_files_for_no_web
+        if use_web:
+            logger.info(f"    Only {len(targeted_files)} targeted files — escalating to web search")
+
         # Cap at 10 relevant files; fill remaining slots with general materials.
+        person_files = targeted_files[:]
         max_person_files = 10
         if len(person_files) < max_person_files:
             remaining = max_person_files - len(person_files)
             person_files.extend(other_files[:remaining])
         else:
             person_files = person_files[:max_person_files]
-        logger.debug(f"    Materials: {len(person_files)} files selected")
+        logger.debug(f"    Materials: {len(person_files)} files selected ({len(targeted_files)} targeted)")
 
         prompt = profile_template.format(
             name=name,
@@ -1218,7 +2107,6 @@ def stage_4_people_profiles(args: Namespace, logger: logging.Logger, prompts_dir
         )
 
         tools = ["WebSearch", "WebFetch"] if use_web else None
-        _eff_profile, _mod_profile = _qp(args, "profile")
         result = call_claude_with_files(
             prompt,
             person_files,
@@ -1253,7 +2141,7 @@ def stage_4_people_profiles(args: Namespace, logger: logging.Logger, prompts_dir
 
         if not result or len(result) < STAGE_4_PROFILE_MIN_CHARS or not validate_stage_4_profile(result):
             logger.warning("    Profile too short, skipping...")
-            continue
+            return None
 
         disclaimer = HYPOTHESIS_DISCLAIMER["profile"][args.language]
         result = f"{disclaimer}\n\n{result}"
@@ -1261,8 +2149,27 @@ def stage_4_people_profiles(args: Namespace, logger: logging.Logger, prompts_dir
         safe_name = sanitize_filename(name)
         profile_path = people_dir / f"{safe_name}.md"
         profile_path.write_text(result, encoding="utf-8")
-        saved.append(profile_path)
         logger.info(f"    Saved: {profile_path.name}")
+        return profile_path
+
+    stage4_workers = min(len(people), args.stage4_workers)
+    if stage4_workers <= 1:
+        for i, person in enumerate(people, 1):
+            path = _process_person(i, person)
+            if path:
+                saved.append(path)
+    else:
+        logger.info(f"  Processing {len(people)} profiles with {stage4_workers} parallel workers")
+        with ThreadPoolExecutor(max_workers=stage4_workers) as pool:
+            futures = {pool.submit(_process_person, i, p): i for i, p in enumerate(people, 1)}
+            for future in as_completed(futures):
+                try:
+                    path = future.result()
+                    if path:
+                        saved.append(path)
+                except Exception as e:
+                    logger.warning(f"    Profile generation error: {e!r}")
+    saved.sort(key=lambda p: p.name)
 
     logger.info(f"Total saved: {len(saved)} profiles")
     return saved if saved else None
@@ -1299,15 +2206,18 @@ def stage_5_facts_and_figures(args: Namespace, logger: logging.Logger, prompts_d
         synthesize_task="synthesize",
         reduction_instruction=f"Consolidate extracted facts and figures for {args.company} into a compact analyst note. Preserve all [SRC: ...] source tags.",
         reduction_task="extract",
+        timeout_multiplier=2,
     )
     if not validate_markdown_artifact(result or "", min_chars=200):
         logger.error("Failed to compile facts and figures")
         return None
 
     result = _postprocess_citations(result, logger, language=args.language)
-    citations_ok, citation_issues = validate_citation_artifact(
+    result, citations_ok, citation_issues = _repair_citation_artifact(
         result,
-        allowed_filenames={p.name for p in materials},
+        args=args,
+        logger=logger,
+        materials=materials,
     )
     if not citations_ok:
         logger.error("Facts and figures citation validation failed:")
@@ -1361,10 +2271,12 @@ def stage_6_generate_strategy(args: Namespace, logger: logging.Logger, prompts_d
         return None
 
     result = _postprocess_citations(result, logger, language=args.language)
-    citations_ok, citation_issues = validate_citation_artifact(
+    result, citations_ok, citation_issues = _repair_citation_artifact(
         result,
+        args=args,
+        logger=logger,
+        materials=materials,
         require_evidence=True,
-        allowed_filenames={p.name for p in materials},
     )
     if not citations_ok:
         logger.error("Strategy citation validation failed:")

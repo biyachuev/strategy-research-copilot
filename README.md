@@ -128,6 +128,9 @@ python3 orchestrator.py "Apple" --enable-stage-4
 # Enable Stage 4 but auto-delete saved profile files after run
 python3 orchestrator.py "Apple" --enable-stage-4 --auto-delete-profiles
 
+# Skip IR research (use manually placed materials in Materials/IR Research/)
+python3 orchestrator.py "Apple" --skip-research
+
 # Research substage only (download + convert IR materials, no strategy generation)
 python3 orchestrator.py "Apple" --research-only
 
@@ -166,15 +169,23 @@ python3 -m py_compile orchestrator.py
 | `--pdf-converter` | auto | Path to `pdf_to_md_claude.py` (auto-detected in project dir) |
 | `--research-dir` | `{workdir}/Materials/IR Research` | Path to IR materials directory |
 | `--research-companies` | all | Filter companies for Research substage (space-separated) |
+| `--skip-research` | off | Skip Research substage (R0–R4); use when IR materials are already in place |
 | `--research-only` | off | Run only Research substage (R0–R4), skip main pipeline |
 | `--max-articles` | `15` | Maximum saved web research articles in DDG mode |
 | `--debug` | off | Show DEBUG logs in console output |
 | `--max-context-chars` | `100000` | Switch to two-pass synthesis above this estimated markdown size |
-| `--chunk-size` | `80000` | Chunk size for two-pass synthesis |
+| `--chunk-size` | `160000` | Chunk size for two-pass synthesis |
 | `--research-workers` | `3` | Parallel Claude workers in Stage 2 Claude mode |
 | `--download-workers` | `5` | Parallel DDG search/download workers |
 | `--future-timeout` | `60` | Timeout for parallel futures in search/research stages |
 | `--http-max-bytes` | `2000000` | Max bytes read from fetched web pages |
+| `--pass1-workers` | `3` | Parallel workers for two-pass extraction (Pass 1 chunks) |
+| `--stage4-workers` | `2` | Parallel workers for Stage 4 people profiles |
+| `--stage4-min-local-files` | `3` | Min targeted local files per person before web search escalation in Stage 4 |
+| `--r0-claude-timeout` | `120` | Timeout in seconds for Claude fallback in R0 IR discovery |
+| `--ir-domain` | — | Override R0: search this domain for IR documents |
+| `--ir-url` | — | Override R0: parse this URL as an IR page to extract PDF links |
+| `--ir-pdf-url` | — | Override R0: directly download this PDF URL |
 | `--clean` | off | Delete intermediate files after completion |
 
 ---
@@ -204,7 +215,7 @@ The Research substage automatically finds and processes IR (Investor Relations) 
 - **R3**: Converts relevant pages to **faithful Markdown** via `pdf_to_md_claude.py` (no compression or summarization — downstream stages receive original formulations)
 - **R4**: Mirrors IR materials into `Runs/{company}/Materials/IR Research/{company}/pdf/` and `.../md/` when `--research-dir` is external (no-op if IR materials already inside workdir)
 
-IR materials are stored inside the working directory by default: `Runs/{company}/Materials/IR Research/{company}/pdf/`. Use `--research-dir` to override. Manually placed PDFs are not re-downloaded.
+IR materials are stored inside the working directory by default: `Runs/{company}/Materials/IR Research/{company}/pdf/`. Use `--research-dir` to override. Manually placed PDFs are not re-downloaded. If you have already downloaded and converted IR materials yourself, use `--skip-research` to skip the entire R0–R4 substage.
 
 Design details: [docs/research_substage_design.md](docs/research_substage_design.md)
 

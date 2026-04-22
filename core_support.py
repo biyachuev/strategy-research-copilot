@@ -69,13 +69,25 @@ DOWNLOAD_THREADS = _env_int("DOWNLOAD_THREADS", 5)
 RESEARCH_THREADS = _env_int("RESEARCH_THREADS", 3)
 FUTURE_TIMEOUT = _env_int("FUTURE_TIMEOUT", 60)
 MAX_CONTEXT_CHARS = _env_int("MAX_CONTEXT_CHARS", 100_000)
-CHUNK_SIZE = _env_int("CHUNK_SIZE", 80_000)
+CHUNK_SIZE = _env_int("CHUNK_SIZE", 160_000)
 HTTP_MAX_BYTES = _env_int("HTTP_MAX_BYTES", 2_000_000)
 ARTICLE_PROMPT_TEXT_LIMIT = _env_int("ARTICLE_PROMPT_TEXT_LIMIT", 30_000)
-PDF_CONVERSION_TIMEOUT = _env_int("PDF_CONVERSION_TIMEOUT", 1_800)
+PDF_CONVERSION_TIMEOUT = _env_int("PDF_CONVERSION_TIMEOUT", 600)
 PDF_CONVERSION_MAX_RETRIES = _env_int("PDF_CONVERSION_MAX_RETRIES", 3)
 PDF_CONVERSION_RETRY_DELAY = _env_int("PDF_CONVERSION_RETRY_DELAY", 15)
 STAGE_4_PROFILE_MIN_CHARS = _env_int("STAGE_4_PROFILE_MIN_CHARS", 1_500)
+
+_CITATION_FILENAME_PATTERN = re.compile(r"`([^`]+\.md)`")
+_CITATION_EVIDENCE_PATTERN = re.compile(r"\[(DECLARED|SUPPORTED|INFERRED)\]", re.IGNORECASE)
+_CITATION_LOCATION_PATTERN = re.compile(
+    r"(?:стр(?:\.|аниц[аы]?|ок(?:а|и)?)?|слайд(?:ы)?|page(?:s)?|slide(?:s)?|line(?:s)?)\s*[:.]?\s*\d+",
+    re.IGNORECASE,
+)
+
+_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
 
 PROJECT_METADATA_FILENAMES = {
     "README.md",
@@ -167,6 +179,11 @@ _GENERATED_OUTPUT_DIR_NAMES: frozenset[str] = frozenset({
     DIR_PEOPLE,                   # Stage 4 profile outputs
     DIR_ORIGINALS,                # Raw source pages fetched during Claude WebSearch
 })
+
+# Path segments that identify IR Research sidecar pdf/ directories.
+# Files inside Materials/IR Research/**/pdf/ are intermediate conversion artifacts;
+# the canonical converted data lives in the parallel md/ directory.
+_IR_SIDECAR_PDF_SEGMENTS = (DIR_MATERIALS, DIR_IR_RESEARCH)
 
 _RED = "\033[91m"
 _RESET = "\033[0m"
@@ -290,7 +307,7 @@ def validate_stage_1_output(search_engine: str, queries: list[str]) -> bool:
 
 
 def validate_stage_4_selection(people: list[dict]) -> bool:
-    if not (5 <= len(people) <= 10):
+    if not (2 <= len(people) <= 10):
         return False
     for person in people:
         if not isinstance(person, dict):
@@ -361,11 +378,16 @@ def validate_citation_artifact(
 ) -> tuple[bool, list[str]]:
     """Validate structural citation requirements for generated markdown artifacts."""
     issues: list[str] = []
-    allowed_filenames_normalized = (
-        {name.lower() for name in allowed_filenames}
-        if allowed_filenames is not None
-        else None
-    )
+    allowed_filenames_normalized = None
+    if allowed_filenames is not None:
+        allowed_filenames_normalized = set()
+        for name in allowed_filenames:
+            normalized = normalize_citation_filename(name)
+            if normalized:
+                allowed_filenames_normalized.add(normalized.lower())
+            cleaned = str(name).strip().replace("\\", "/").strip("/")
+            if cleaned:
+                allowed_filenames_normalized.add(cleaned.lower())
 
     fn_refs = sorted(set(int(n) for n in re.findall(r"\[\^(\d+)\](?!:)", text)))
     fn_defs = {
@@ -381,34 +403,39 @@ def validate_citation_artifact(
     if orphan_refs:
         issues.append(f"orphan footnote references: {orphan_refs}")
 
-    filename_pattern = re.compile(r"`([^`]+\.md)`")
-    evidence_pattern = re.compile(r"\[(DECLARED|SUPPORTED|INFERRED)\]", re.IGNORECASE)
-    location_pattern = re.compile(r"(?:стр\.|слайд|строк[иа]|page|slide|line)\s*\d+", re.IGNORECASE)
-
     for number in fn_refs:
         definition = fn_defs.get(number, "")
         if not definition:
             continue
         if "источник не указан" in definition.lower() or "source not specified" in definition.lower():
             issues.append(f"footnote [^{number}] has placeholder source text")
-        filenames = filename_pattern.findall(definition)
+        filenames = _CITATION_FILENAME_PATTERN.findall(definition)
         if not filenames:
             issues.append(f"footnote [^{number}] is missing a markdown filename")
         elif allowed_filenames_normalized is not None:
             missing_files = [
                 filename for filename in filenames
-                if filename.lower() not in allowed_filenames_normalized
+                if normalize_citation_filename(filename).lower() not in allowed_filenames_normalized
+                and filename.strip().replace("\\", "/").strip("/").lower() not in allowed_filenames_normalized
             ]
             if missing_files:
                 issues.append(
                     f"footnote [^{number}] cites unknown markdown filename(s): {missing_files}"
                 )
-        if require_location and not location_pattern.search(definition):
+        if require_location and not _CITATION_LOCATION_PATTERN.search(definition):
             issues.append(f"footnote [^{number}] is missing page/slide/line location")
-        if require_evidence and not evidence_pattern.search(definition):
+        if require_evidence and not _CITATION_EVIDENCE_PATTERN.search(definition):
             issues.append(f"footnote [^{number}] is missing an evidence marker")
 
     return not issues, issues
+
+
+def normalize_citation_filename(filename: str) -> str:
+    """Normalize citation filenames to the markdown basename."""
+    cleaned = str(filename).strip().replace("\\", "/").strip("/")
+    if not cleaned:
+        return ""
+    return Path(cleaned).name
 
 
 def call_claude(
@@ -595,6 +622,42 @@ def load_prompt(stage_name: str, prompts_dir: Path) -> str:
     return prompt_file.read_text(encoding="utf-8")
 
 
+def browser_headers(
+    url: str,
+    *,
+    accept_pdf: bool = False,
+    user_agent: str | None = None,
+) -> dict[str, str]:
+    parsed = urlparse(url)
+    headers = {
+        "User-Agent": user_agent or _BROWSER_USER_AGENT,
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if accept_pdf:
+        headers["Accept"] = "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8"
+    else:
+        headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    if parsed.scheme and parsed.netloc:
+        headers["Referer"] = f"{parsed.scheme}://{parsed.netloc}/"
+    return headers
+
+
+def is_too_many_redirects_error(exc: Exception) -> bool:
+    return exc.__class__.__name__ == "TooManyRedirects"
+
+
+def _is_ir_sidecar_pdf_path(rel_parts: tuple[str, ...]) -> bool:
+    """Check if path is inside Materials/IR Research/**/pdf/ (sidecar artifacts)."""
+    try:
+        mat_idx = rel_parts.index(_IR_SIDECAR_PDF_SEGMENTS[0])
+        ir_idx = rel_parts.index(_IR_SIDECAR_PDF_SEGMENTS[1])
+        if ir_idx == mat_idx + 1 and "pdf" in rel_parts[ir_idx + 1:]:
+            return True
+    except ValueError:
+        pass
+    return False
+
+
 def collect_materials(workdir: Path, extensions: set[str] | None = None) -> list[Path]:
     if extensions is None:
         extensions = {".md"}
@@ -610,6 +673,8 @@ def collect_materials(workdir: Path, extensions: set[str] | None = None) -> list
             or part.startswith(".")
             for part in rel_parts
         ):
+            continue
+        if _is_ir_sidecar_pdf_path(rel_parts):
             continue
         if p.is_file() and p.name in PROJECT_METADATA_FILENAMES:
             continue
@@ -753,14 +818,17 @@ def _has_converted_markdown(path: Path) -> bool:
     return False
 
 
-def find_convertible_files(workdir: Path) -> list[Path]:
+def find_convertible_files(workdir: Path, *, exclude_dirs: list[Path] | None = None) -> list[Path]:
     result: list[Path] = []
+    _resolved_excludes = [d.resolve() for d in exclude_dirs] if exclude_dirs else []
     for p in workdir.rglob("*"):
         try:
             rel_parts = p.relative_to(workdir).parts
         except ValueError:
             rel_parts = p.parts
         if any(part in (DIR_PROCESSING, "__pycache__", "prompts") or part.startswith(".") for part in rel_parts):
+            continue
+        if _resolved_excludes and any(p.resolve().is_relative_to(d) for d in _resolved_excludes):
             continue
         if p.is_file() and p.suffix.lower() in {".pdf", ".docx"} and not _has_converted_markdown(p):
             result.append(p)
@@ -795,7 +863,7 @@ def convert_pdf(
         result = subprocess.run(
             cmd,
             capture_output=True,
-            timeout=1800,
+            timeout=PDF_CONVERSION_TIMEOUT,
             env={
                 **{k: v for k, v in os.environ.items() if k != "CLAUDECODE"},
                 "DISABLE_AUTOUPDATER": "1",
@@ -812,7 +880,7 @@ def convert_pdf(
         logger.info(f"  Done: {md_path.name} ({md_path.stat().st_size // 1024} KB, {elapsed:.1f}s)")
         return md_path
     except subprocess.TimeoutExpired:
-        logger.error(f"  PDF conversion timeout (1800s): {pdf_path.name}")
+        logger.error(f"  PDF conversion timeout ({PDF_CONVERSION_TIMEOUT}s): {pdf_path.name}")
         return None
     except Exception as e:
         logger.error(f"  PDF conversion error {pdf_path.name}: {e}")
@@ -841,7 +909,11 @@ def convert_docx(docx_path: Path, logger: logging.Logger) -> Path | None:
 
 
 def convert_documents(args: Namespace, logger: logging.Logger) -> list[Path]:
-    files = find_convertible_files(args.workdir)
+    exclude_dirs: list[Path] = []
+    research_dir = getattr(args, "research_dir", None)
+    if research_dir and Path(research_dir).resolve().is_relative_to(args.workdir.resolve()):
+        exclude_dirs.append(Path(research_dir))
+    files = find_convertible_files(args.workdir, exclude_dirs=exclude_dirs)
     if not files:
         logger.info("Stage 0: no new PDF/DOCX files to convert")
         return []
@@ -1143,18 +1215,14 @@ def parse_strategy_citations(strategy_text: str) -> dict:
     fn_def_pattern = re.compile(
         r"^\[\^(\d+)\]:\s*(.+)$", re.MULTILINE
     )
-    file_pattern = re.compile(r"`([^`]+\.md)`")
-    evidence_pattern = re.compile(r"\[(DECLARED|SUPPORTED|INFERRED)\]", re.IGNORECASE)
-    location_pattern = re.compile(r"(?:стр\.|слайд|строк[иа]|page|slide|line)\s*\d+", re.IGNORECASE)
-
     footnotes: dict[int, dict] = {}
     for m in fn_def_pattern.finditer(strategy_text):
         fn_num = int(m.group(1))
         definition = m.group(2).strip()
 
-        files = file_pattern.findall(definition)
-        evidence_markers = evidence_pattern.findall(definition)
-        has_location = bool(location_pattern.search(definition))
+        files = [normalize_citation_filename(f) for f in _CITATION_FILENAME_PATTERN.findall(definition)]
+        evidence_markers = _CITATION_EVIDENCE_PATTERN.findall(definition)
+        has_location = bool(_CITATION_LOCATION_PATTERN.search(definition))
 
         # Determine evidence level: take the strongest marker
         evidence = "unknown"
@@ -1475,12 +1543,7 @@ def download_pdf(url: str, dest: Path, logger: logging.Logger) -> Path | None:
         logger.warning(f"  Blocked private URL: {url[:80]}")
         return None
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        )
-    }
+    headers = browser_headers(url, accept_pdf=True)
     try:
         with requests.get(url, timeout=60, headers=headers, stream=True) as resp:
             resp.raise_for_status()
@@ -1496,7 +1559,10 @@ def download_pdf(url: str, dest: Path, logger: logging.Logger) -> Path | None:
         logger.info(f"  Downloaded: {dest.name} ({size_mb:.1f} MB)")
         return dest
     except Exception as e:
-        logger.error(f"  Download failed {url[:80]}: {e}")
+        if is_too_many_redirects_error(e):
+            logger.error(f"  Download failed {url[:80]}: redirect loop while resolving URL")
+        else:
+            logger.error(f"  Download failed {url[:80]}: {e}")
         if dest.exists():
             dest.unlink()
         return None
@@ -1661,13 +1727,7 @@ def fetch_url_text(
     if _is_private_url(url):
         return None
 
-    headers = {
-        "User-Agent": user_agent
-        or (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        )
-    }
+    headers = browser_headers(url, user_agent=user_agent)
     with requests.get(url, timeout=timeout, headers=headers, stream=True) as resp:
         resp.raise_for_status()
         content_type = resp.headers.get("Content-Type", "")

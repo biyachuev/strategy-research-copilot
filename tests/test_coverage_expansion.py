@@ -180,6 +180,7 @@ def test_stage4_people_profiles_retries_without_web_and_saves_profiles(
             "Select people for {company} from {org_structure_path}\n"
             "# Stage 4b:\n"
             "Profile {name} ({position}) at {company}.\n"
+            "{context}\n"
             "{web_search_instruction}\n"
             "{language_instruction}\n"
         ),
@@ -210,14 +211,133 @@ def test_stage4_people_profiles_retries_without_web_and_saves_profiles(
 
     args = make_args(tmp_path)
     args.skip_search = False
+    args.stage4_workers = 1  # sequential for deterministic test
 
     result = stage_mod.stage_4_people_profiles(args, silent_logger, prompts_dir)
 
     assert result is not None
     assert len(result) == 5
     assert (tmp_path / "Materials" / "People" / "Jane Roe.md").exists()
+    # Jane Roe has <3 targeted local files, so web search is escalated.
     assert any("Jane Roe" in call["prompt"] and call["tools"] == ["WebSearch", "WebFetch"] for call in calls)
+    # After web search fails (too short), retries without web.
     assert any("Jane Roe" in call["prompt"] and call["tools"] is None for call in calls)
+
+
+def test_stage_4_escalates_to_web_when_few_local_files(
+    tmp_path, monkeypatch, make_args, silent_logger
+):
+    """Web search should only be used when a person has fewer than min_local_files targeted files."""
+    org_file = tmp_path / "Org Structure (Hypothesis) TestCo.md"
+    org_file.write_text(
+        "CEO Jane Roe\nCFO John Poe\nCOO Mary Major\nCTO Bob Smith\nCMO Nina Lane\n",
+        encoding="utf-8",
+    )
+    # Create enough targeted files for Bob Smith (3+), but not for Jane Roe.
+    for i in range(3):
+        (tmp_path / f"bob_doc_{i}.md").write_text(f"Bob Smith mentioned here {i}", encoding="utf-8")
+
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "stage_4_people_profiles.md").write_text(
+        (
+            "Select people for {company} from {org_structure_path}\n"
+            "# Stage 4b:\n"
+            "Profile {name} ({position}) at {company}.\n"
+            "{context}\n"
+            "{web_search_instruction}\n"
+            "{language_instruction}\n"
+        ),
+        encoding="utf-8",
+    )
+
+    selection = [
+        {"name": "Jane Roe", "position": "CEO"},
+        {"name": "John Poe", "position": "CFO"},
+        {"name": "Mary Major", "position": "COO"},
+        {"name": "Bob Smith", "position": "CTO"},
+        {"name": "Nina Lane", "position": "CMO"},
+    ]
+    calls = []
+
+    def fake_call_with_files(prompt, file_paths, *args, **kwargs):
+        calls.append({"prompt": prompt, "tools": kwargs.get("allowed_tools")})
+        if "Select people" in prompt:
+            return json.dumps(selection)
+        for person in selection:
+            if person["name"] in prompt:
+                return _valid_stage4_profile(person["name"])
+        raise AssertionError("unexpected prompt")
+
+    monkeypatch.setattr(stage_mod, "call_claude_with_files", fake_call_with_files)
+
+    args = make_args(tmp_path)
+    args.skip_search = False
+    args.stage4_workers = 1
+
+    result = stage_mod.stage_4_people_profiles(args, silent_logger, prompts_dir)
+
+    assert result is not None
+    # Jane Roe: only org_file targeted (1 file) → web search escalated
+    jane_calls = [c for c in calls if "Jane Roe" in c.get("prompt", "") and "Select people" not in c["prompt"]]
+    assert any(c["tools"] == ["WebSearch", "WebFetch"] for c in jane_calls)
+    # Bob Smith: org_file + 3 bob_doc files (4 files >= 3) → no web search
+    bob_calls = [c for c in calls if "Bob Smith" in c.get("prompt", "") and "Select people" not in c["prompt"]]
+    assert all(c["tools"] is None for c in bob_calls)
+
+
+def test_stage_4_parallel_profiles(
+    tmp_path, monkeypatch, make_args, silent_logger
+):
+    """Stage 4 should produce identical results when running with parallel workers."""
+    org_file = tmp_path / "Org Structure (Hypothesis) TestCo.md"
+    org_file.write_text(
+        "CEO Alice\nCFO Bob\nCTO Carol\nCOO Dave\nCMO Eve\n",
+        encoding="utf-8",
+    )
+
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "stage_4_people_profiles.md").write_text(
+        (
+            "Select people for {company} from {org_structure_path}\n"
+            "# Stage 4b:\n"
+            "Profile {name} ({position}) at {company}.\n"
+            "{context}\n"
+            "{web_search_instruction}\n"
+            "{language_instruction}\n"
+        ),
+        encoding="utf-8",
+    )
+
+    selection = [
+        {"name": "Alice", "position": "CEO"},
+        {"name": "Bob", "position": "CFO"},
+        {"name": "Carol", "position": "CTO"},
+        {"name": "Dave", "position": "COO"},
+        {"name": "Eve", "position": "CMO"},
+    ]
+
+    def fake_call_with_files(prompt, file_paths, *args, **kwargs):
+        if "Select people" in prompt:
+            return json.dumps(selection)
+        for person in selection:
+            if person["name"] in prompt:
+                return _valid_stage4_profile(person["name"])
+        raise AssertionError("unexpected prompt")
+
+    monkeypatch.setattr(stage_mod, "call_claude_with_files", fake_call_with_files)
+
+    args = make_args(tmp_path)
+    args.skip_search = True
+    args.stage4_workers = 2
+
+    result = stage_mod.stage_4_people_profiles(args, silent_logger, prompts_dir)
+
+    assert result is not None
+    assert len(result) == 5
+    result_names = sorted(p.stem for p in result)
+    assert result_names == ["Alice", "Bob", "Carol", "Dave", "Eve"]
 
 
 def test_stage5_facts_and_figures_converts_src_tags_and_saves_output(
@@ -427,6 +547,33 @@ def test_call_claude_passes_effort_high(monkeypatch, silent_logger):
     assert "--effort" in cmd
     idx = cmd.index("--effort")
     assert cmd[idx + 1] == "high"
+
+
+def test_convert_pdf_uses_pdf_conversion_timeout(tmp_path, monkeypatch, silent_logger):
+    """convert_pdf() must use PDF_CONVERSION_TIMEOUT, not a hardcoded value."""
+    pdf_path = tmp_path / "test.pdf"
+    pdf_path.write_text("fake pdf", encoding="utf-8")
+    converter = tmp_path / "pdf_to_md_claude.py"
+    converter.write_text("# fake converter", encoding="utf-8")
+
+    captured_timeouts = []
+
+    class FakeResult:
+        def __init__(self):
+            self.returncode = 1
+            self.stdout = b""
+            self.stderr = b"error"
+
+    def fake_run(cmd, **kwargs):
+        captured_timeouts.append(kwargs.get("timeout"))
+        return FakeResult()
+
+    monkeypatch.setattr(core_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(core_mod, "PDF_CONVERSION_TIMEOUT", 42)
+
+    core_mod.convert_pdf(pdf_path, silent_logger, pdf_converter=converter)
+
+    assert captured_timeouts == [42]
 
 
 def test_chunk_text_blocks_oversized_finds_boundary():

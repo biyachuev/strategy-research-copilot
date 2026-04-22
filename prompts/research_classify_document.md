@@ -1,8 +1,11 @@
 You are an IR document analyst. Examine this PDF document and determine which pages contain strategically relevant content.
 
+Company under research: **{company}**
 Document: {filename}
 Total pages: {total_pages}
 {context}
+
+**First, verify that this document actually belongs to or is about "{company}".** If the document is clearly about a different company or entity, set `"relevant": false` and stop.
 
 You will be shown the first {preview_pages} pages of this document. Based on the table of contents, section structure, and content preview, identify the page ranges that contain strategically relevant information.
 
@@ -27,6 +30,7 @@ Sections to EXCLUDE:
 Return a JSON object:
 ```json
 {{
+  "relevant": true|false,
   "doc_type": "annual_report|presentation|press_release|strategic_doc|other",
   "convert_all": true|false,
   "page_range": "1-79",
@@ -35,6 +39,7 @@ Return a JSON object:
 ```
 
 Rules:
+- If the document is NOT about "{company}", set "relevant" to false, "doc_type" to "other", "convert_all" to false, "page_range" to "", and explain in "rationale"
 - For short documents (30 pages or fewer): set "convert_all" to true, "page_range" to "1-{total_pages}"
 - For long documents (>30 pages): set "convert_all" to false, specify the relevant page range
 - Page ranges can use commas: "1-15,25-40,60-79"

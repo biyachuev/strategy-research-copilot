@@ -1,14 +1,14 @@
 # Stage 4a: Select Key Executives
 
 ## Purpose
-Identify the 5-10 most strategically important executives from the organizational structure.
+Identify the most strategically important executives from the organizational structure (typically 5-10, but fewer is acceptable if the company discloses limited information).
 
 ## Input
 - Organizational structure file: `{org_structure_path}`
 
 ## Task
 
-Select the **5-10 MOST IMPORTANT** executives for analyzing the strategy of `{company}`.
+Select the **MOST IMPORTANT** executives for analyzing the strategy of `{company}` (aim for 5-10, minimum 2). If the organizational structure only identifies a few named executives, return all of them.
 
 **Priority:**
 1. CEO / General Director

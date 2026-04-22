@@ -365,7 +365,7 @@ Generate profiles for strategically important executives.
 
 ### Output
 
-- 5-10 people selected from org structure
+- 2-10 people selected from org structure
 - one Markdown profile per person in `Materials/People/`
 
 ### Output Contract

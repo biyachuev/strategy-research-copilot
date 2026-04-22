@@ -195,7 +195,7 @@ Output:
 
 Flow:
 1. Read Stage 3 output
-2. Select 5-10 key people
+2. Select 2-10 key people
 3. For each person:
    - select targeted materials: org structure file + files mentioning the person by name (capped at 10 files)
    - optionally enrich with web search unless `--skip-search`

@@ -20,6 +20,39 @@ def test_collect_materials_excludes_metadata_and_prompts(tmp_path):
     assert [p.name for p in files] == ["notes.md"]
 
 
+def test_collect_materials_excludes_pdf_sidecar_dir(tmp_path):
+    """Files inside Materials/IR Research/**/pdf/ should be excluded from the analytical corpus."""
+    (tmp_path / "notes.md").write_text("useful")
+    pdf_dir = tmp_path / "Materials" / "IR Research" / "Acme" / "pdf"
+    pdf_dir.mkdir(parents=True)
+    (pdf_dir / "report.md").write_text("sidecar — should be excluded")
+    md_dir = tmp_path / "Materials" / "IR Research" / "Acme" / "md"
+    md_dir.mkdir(parents=True)
+    (md_dir / "report.md").write_text("canonical — should be included")
+
+    files = src2.collect_materials(tmp_path)
+
+    names = [p.name for p in files]
+    assert "notes.md" in names
+    # Only the canonical md/ version should be collected, not the pdf/ sidecar.
+    assert names.count("report.md") == 1
+    assert any("md" in str(p.parent) and "pdf" not in str(p.parent) for p in files if p.name == "report.md")
+
+
+def test_collect_materials_keeps_arbitrary_pdf_dir(tmp_path):
+    """A user-created pdf/ folder outside IR Research should NOT be excluded."""
+    (tmp_path / "notes.md").write_text("useful")
+    arbitrary_pdf_dir = tmp_path / "some" / "other" / "pdf"
+    arbitrary_pdf_dir.mkdir(parents=True)
+    (arbitrary_pdf_dir / "report.md").write_text("user data in pdf/ folder")
+
+    files = src2.collect_materials(tmp_path)
+
+    names = [p.name for p in files]
+    assert "notes.md" in names
+    assert "report.md" in names
+
+
 def test_find_convertible_files_finds_pdf_and_docx_without_md(tmp_path):
     (tmp_path / "deck.pdf").write_text("pdf placeholder")
     (tmp_path / "brief.docx").write_text("docx placeholder")
@@ -44,6 +77,20 @@ def test_find_convertible_files_skips_ir_pdf_with_parallel_md_cache(tmp_path):
     assert files == []
 
 
+def test_find_convertible_files_skips_research_dir_pdfs(tmp_path):
+    """PDFs inside research_dir (IR Research) should be excluded when exclude_dirs is set."""
+    ir_dir = tmp_path / "Materials" / "IR Research"
+    ir_pdf = ir_dir / "Acme" / "pdf" / "annual.pdf"
+    ir_pdf.parent.mkdir(parents=True)
+    ir_pdf.write_text("pdf placeholder")
+    # A top-level PDF should still be found.
+    (tmp_path / "deck.pdf").write_text("pdf placeholder")
+
+    files = src2.find_convertible_files(tmp_path, exclude_dirs=[ir_dir])
+
+    assert [p.name for p in files] == ["deck.pdf"]
+
+
 def test_qp_respects_model_override(tmp_path, make_args):
     args = make_args(tmp_path, model="haiku")
     effort, model = core_mod._qp(args, "synthesize")
@@ -62,6 +109,9 @@ def test_validate_stage1_output_by_mode():
 def test_validate_stage4_selection_and_profile():
     people = [{"name": f"Person {i}", "position": "VP"} for i in range(5)]
     assert src2.validate_stage_4_selection(people)
+    # 2 people is now the minimum (companies like OZON have very few public executives)
+    assert src2.validate_stage_4_selection([{"name": "A", "position": "CEO"}, {"name": "B", "position": "CFO"}])
+    assert not src2.validate_stage_4_selection([{"name": "Only One", "position": "CEO"}])
     assert not src2.validate_stage_4_selection([{"name": "Only Name"}])
     assert src2.validate_stage_4_profile(
         "\n".join(
@@ -91,6 +141,18 @@ def test_validate_citation_artifact_rejects_unknown_filenames():
 
     assert is_valid is False
     assert any("unknown markdown filename" in issue for issue in issues)
+
+
+def test_validate_citation_artifact_accepts_relative_material_path():
+    text = "Fact[^1]\n\n[^1]: [SUPPORTED] `Materials/Articles/report.md`, строки 10-12"
+
+    is_valid, issues = core_mod.validate_citation_artifact(
+        text,
+        allowed_filenames={"report.md"},
+    )
+
+    assert is_valid is True
+    assert issues == []
 
 
 def test_sanitize_filename_uses_safe_fallback_and_avoids_reserved_names():
@@ -807,8 +869,32 @@ def test_download_pdf_rejects_private_url(tmp_path, monkeypatch):
     assert result is None
 
 
+def test_download_pdf_handles_redirect_loop(tmp_path, monkeypatch):
+    """download_pdf should fail cleanly on redirect loops."""
+    class TooManyRedirects(Exception):
+        pass
+
+    class FakeRequests:
+        @staticmethod
+        def get(*args, **kwargs):
+            raise TooManyRedirects("redirect loop")
+
+    monkeypatch.setattr(core_mod, "requests", FakeRequests)
+    monkeypatch.setattr(core_mod, "_is_private_url", lambda url: False)
+
+    dest = tmp_path / "test.pdf"
+    import logging
+    logger = logging.getLogger("test")
+    logger.addHandler(logging.NullHandler())
+
+    result = core_mod.download_pdf("https://example.com/report.pdf", dest, logger)
+
+    assert result is None
+    assert not dest.exists()
+
+
 def test_stage_r0_discover_ir_downloads_pdfs(tmp_path, monkeypatch, make_args, silent_logger, prompts_dir):
-    """R0 should call Claude, parse JSON, and download PDFs."""
+    """R0 should call Claude fallback (when DDG finds nothing), parse JSON, and download PDFs."""
     company_dir = tmp_path / "research" / "acme"
     company_dir.mkdir(parents=True)
 
@@ -820,6 +906,10 @@ def test_stage_r0_discover_ir_downloads_pdfs(tmp_path, monkeypatch, make_args, s
     ])
 
     downloaded_urls = []
+
+    # Disable DDG and requests so deterministic steps find nothing → Claude fallback triggers
+    monkeypatch.setattr(stage_mod, "DDGS", None)
+    monkeypatch.setattr(stage_mod, "requests", None)
 
     def fake_call(prompt, *args, **kwargs):
         return response_json
@@ -856,6 +946,10 @@ def test_stage_r0_uses_cached_pdfs(tmp_path, monkeypatch, make_args, silent_logg
 
     download_called = {"value": False}
 
+    # Disable DDG and requests so Claude fallback provides the document list
+    monkeypatch.setattr(stage_mod, "DDGS", None)
+    monkeypatch.setattr(stage_mod, "requests", None)
+
     def fake_call(prompt, *args, **kwargs):
         return response_json
 
@@ -871,6 +965,486 @@ def test_stage_r0_uses_cached_pdfs(tmp_path, monkeypatch, make_args, silent_logg
 
     assert download_called["value"] is False
     assert cached in result
+
+
+def test_stage_r0_ddg_primary_discovers_direct_document_urls(
+    tmp_path, monkeypatch, make_args, silent_logger, prompts_dir
+):
+    """DDG search (now primary, not fallback) should discover direct PDF/docspreview URLs."""
+    company_dir = tmp_path / "research" / "ozon"
+    company_dir.mkdir(parents=True)
+
+    class FakeDDGS:
+        def __init__(self, timeout=30):
+            self.timeout = timeout
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def text(self, query, max_results=5):
+            return [
+                {
+                    "href": "https://ir.ozon.com/docspreview?pfn=abc123&dfn=abc123&rfn=Ozon+Financial+Results+2025&dfe=pdf&pfe=pdf",
+                    "title": "PDF Viewer",
+                    "body": "Financial results presentation",
+                },
+                {
+                    "href": "https://ir.ozon.com/upload/iblock/demo/Ozon_Annual_Report_2024.pdf",
+                    "title": "Annual Report 2024 - Ozon",
+                    "body": "Latest annual report",
+                },
+            ]
+
+    downloaded = []
+    claude_called = {"value": False}
+
+    def fake_download(url, dest, logger):
+        downloaded.append((url, dest.name))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"%PDF")
+        return dest
+
+    def fake_call(prompt, *args, **kwargs):
+        claude_called["value"] = True
+        return None
+
+    monkeypatch.setattr(stage_mod, "call_claude", fake_call)
+    monkeypatch.setattr(stage_mod, "DDGS", FakeDDGS)
+    monkeypatch.setattr(stage_mod, "requests", None)  # Disable SEC/IR-page network calls
+    monkeypatch.setattr(stage_mod, "download_pdf", fake_download)
+
+    args = make_args(tmp_path)
+    result = stage_mod.stage_r0_discover_ir("OZON", company_dir, args, silent_logger, prompts_dir)
+
+    assert len(result) == 2
+    assert any(name == "Ozon Financial Results 2025.pdf" for _, name in downloaded)
+    assert any(name == "Ozon_Annual_Report_2024.pdf" for _, name in downloaded)
+
+
+def test_stage_r0_deterministic_first_skips_claude_when_enough_docs(
+    tmp_path, monkeypatch, make_args, silent_logger, prompts_dir
+):
+    """When DDG discovers >= 3 documents, Claude should NOT be called."""
+    company_dir = tmp_path / "research" / "acme"
+    company_dir.mkdir(parents=True)
+
+    class FakeDDGS:
+        def __init__(self, timeout=30):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def text(self, query, max_results=5):
+            return [
+                {"href": f"https://example.com/doc_{i}.pdf", "title": f"Doc {i}", "body": "annual report"}
+                for i in range(4)
+            ]
+
+    claude_called = {"value": False}
+
+    def fake_call(prompt, *args, **kwargs):
+        claude_called["value"] = True
+        return None
+
+    def fake_download(url, dest, logger):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"%PDF")
+        return dest
+
+    monkeypatch.setattr(stage_mod, "DDGS", FakeDDGS)
+    monkeypatch.setattr(stage_mod, "requests", None)
+    monkeypatch.setattr(stage_mod, "call_claude", fake_call)
+    monkeypatch.setattr(stage_mod, "download_pdf", fake_download)
+
+    args = make_args(tmp_path)
+    result = stage_mod.stage_r0_discover_ir("Acme", company_dir, args, silent_logger, prompts_dir)
+
+    assert claude_called["value"] is False
+    assert len(result) >= 3
+
+
+def test_stage_r0_rejects_non_downloadable_ddg_urls_and_falls_back_to_claude(
+    tmp_path, monkeypatch, make_args, silent_logger, prompts_dir
+):
+    """Non-downloadable direct links from DDG should not suppress the Claude fallback."""
+    company_dir = tmp_path / "research" / "ozon"
+    company_dir.mkdir(parents=True)
+
+    class FakeDDGS:
+        def __init__(self, timeout=30):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def text(self, query, max_results=5):
+            return [
+                {"href": f"https://ir.ozon.com/upload/bad_{i}.pdf", "title": f"Bad Doc {i}", "body": "annual report"}
+                for i in range(3)
+            ]
+
+    claude_called = {"value": False}
+    downloaded = []
+
+    def fake_validate(url, logger, timeout=10):
+        return "example.com" in url
+
+    def fake_call(prompt, *args, **kwargs):
+        claude_called["value"] = True
+        return json.dumps([
+            {
+                "url": "https://example.com/acme_ar_2024.pdf",
+                "filename": "Acme_AR_2024.pdf",
+                "type": "annual_report",
+                "description": "Annual Report 2024",
+            }
+        ])
+
+    def fake_download(url, dest, logger):
+        downloaded.append(url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"%PDF")
+        return dest
+
+    monkeypatch.setattr(stage_mod, "DDGS", FakeDDGS)
+    monkeypatch.setattr(stage_mod, "requests", object())
+    monkeypatch.setattr(stage_mod, "_r0_validate_url", fake_validate)
+    monkeypatch.setattr(stage_mod, "call_claude", fake_call)
+    monkeypatch.setattr(stage_mod, "download_pdf", fake_download)
+
+    args = make_args(tmp_path)
+    result = stage_mod.stage_r0_discover_ir("OZON", company_dir, args, silent_logger, prompts_dir)
+
+    assert claude_called["value"] is True
+    assert downloaded == ["https://example.com/acme_ar_2024.pdf"]
+    assert len(result) == 1
+
+
+def test_stage_r0_known_host_search_uses_targeted_domains(
+    tmp_path, monkeypatch, make_args, silent_logger, prompts_dir
+):
+    """Known host rules should generate site:-scoped queries for matched companies."""
+    company_dir = tmp_path / "research" / "mts_bank"
+    company_dir.mkdir(parents=True)
+
+    captured_queries = []
+
+    class FakeDDGS:
+        def __init__(self, timeout=30):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def text(self, query, max_results=5):
+            captured_queries.append(query)
+            if "ir.mtsbank.ru" in query:
+                return [
+                    {"href": "https://ir.mtsbank.ru/upload/ar_2024.pdf", "title": "Annual Report", "body": ""},
+                ]
+            return []
+
+    def fake_download(url, dest, logger):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"%PDF")
+        return dest
+
+    monkeypatch.setattr(stage_mod, "DDGS", FakeDDGS)
+    monkeypatch.setattr(stage_mod, "requests", None)  # Disable deterministic HEAD checks
+    monkeypatch.setattr(stage_mod, "call_claude", lambda *a, **kw: None)
+    monkeypatch.setattr(stage_mod, "download_pdf", fake_download)
+
+    args = make_args(tmp_path)
+    stage_mod.stage_r0_discover_ir("МТС Банк", company_dir, args, silent_logger, prompts_dir)
+
+    assert any("site:mtsbank.ru" in q for q in captured_queries)
+
+
+def test_stage_r0_claude_fallback_uses_short_timeout(
+    tmp_path, monkeypatch, make_args, silent_logger, prompts_dir
+):
+    """Claude fallback in R0 should use the short r0_claude_timeout, not the long 900s timeout."""
+    company_dir = tmp_path / "research" / "acme"
+    company_dir.mkdir(parents=True)
+
+    captured_timeout = {}
+
+    # Disable DDG so Claude fallback triggers
+    monkeypatch.setattr(stage_mod, "DDGS", None)
+    # Disable network calls in deterministic/SEC/IR-page steps
+    monkeypatch.setattr(stage_mod, "requests", None)
+
+    def fake_call(prompt, *args, **kwargs):
+        captured_timeout["value"] = kwargs.get("timeout")
+        return json.dumps([])
+
+    monkeypatch.setattr(stage_mod, "call_claude", fake_call)
+
+    args = make_args(tmp_path)
+    args.r0_claude_timeout = 90
+    stage_mod.stage_r0_discover_ir("Acme", company_dir, args, silent_logger, prompts_dir)
+
+    assert captured_timeout["value"] == 90
+
+
+def test_stage_r0_meta_routes_latin_ru_companies_correctly(
+    tmp_path, monkeypatch, make_args, silent_logger, prompts_dir
+):
+    """Latin-named RU companies (OZON, X5, MTS Bank, HeadHunter) must route to RU market sources."""
+    for company_name in ("OZON", "X5", "MTS Bank", "HeadHunter"):
+        meta = stage_mod._r0_resolve_meta(company_name)
+        assert meta is not None, f"No metadata for {company_name}"
+        assert meta.market == "RU", f"{company_name} should be RU, got {meta.market}"
+
+
+def test_stage_r0_meta_us_eu_companies(tmp_path):
+    """US/EU companies should have correct market and CIK."""
+    for company_name, expected_market in [
+        ("Amazon", "US"), ("PayPal", "US"), ("SAP", "EU"), ("ASML", "EU"),
+    ]:
+        meta = stage_mod._r0_resolve_meta(company_name)
+        assert meta is not None, f"No metadata for {company_name}"
+        assert meta.market == expected_market, f"{company_name}: expected {expected_market}, got {meta.market}"
+        assert meta.cik, f"{company_name} should have CIK"
+
+
+def test_stage_r0_sec_search_builds_query_for_cik(
+    tmp_path, monkeypatch, silent_logger
+):
+    """SEC search should use CIK from metadata and only accept PDF filings."""
+    import types
+    captured_urls = []
+
+    class FakeResponse:
+        status_code = 200
+        def json(self):
+            return {
+                "filings": {"recent": {
+                    "form": ["10-K", "10-Q", "10-K"],
+                    "accessionNumber": [
+                        "0001018724-25-000001",
+                        "0001018724-25-000002",
+                        "0001018724-24-000003",
+                    ],
+                    "primaryDocument": [
+                        "amzn-20241231.htm",      # HTML → should be skipped (or CloudFront fallback)
+                        "amzn-20250930.htm",       # HTML → should be skipped
+                        "amzn-20231231-10k.pdf",   # PDF → should be accepted
+                    ],
+                }}
+            }
+
+    fake_requests = types.SimpleNamespace(
+        get=lambda url, **kw: (captured_urls.append(url), FakeResponse())[1],
+        head=lambda url, **kw: types.SimpleNamespace(status_code=404, headers={}),
+    )
+    monkeypatch.setattr(stage_mod, "requests", fake_requests)
+
+    meta = stage_mod._r0_resolve_meta("Amazon")
+    docs = stage_mod._r0_sec_search(meta, "Amazon", silent_logger)
+
+    assert len(captured_urls) >= 1
+    assert "CIK" in captured_urls[0]
+    # Only the .pdf filing should be accepted; .htm ones are skipped
+    # (CloudFront fallback also returns 404 in our mock)
+    assert len(docs) == 1
+    assert docs[0]["url"].endswith(".pdf")
+
+
+def test_stage_r0_sec_search_skips_html_filings(
+    tmp_path, monkeypatch, silent_logger
+):
+    """SEC search must not return HTML filing pages as document URLs."""
+    import types
+
+    class FakeResponse:
+        status_code = 200
+        def json(self):
+            return {
+                "filings": {"recent": {
+                    "form": ["10-K"],
+                    "accessionNumber": ["0001018724-25-000001"],
+                    "primaryDocument": ["amzn-20241231.htm"],
+                }}
+            }
+
+    fake_requests = types.SimpleNamespace(
+        get=lambda url, **kw: FakeResponse(),
+        head=lambda url, **kw: types.SimpleNamespace(status_code=404, headers={}),
+    )
+    monkeypatch.setattr(stage_mod, "requests", fake_requests)
+
+    meta = stage_mod._r0_resolve_meta("Amazon")
+    docs = stage_mod._r0_sec_search(meta, "Amazon", silent_logger)
+
+    # All filings are HTML, CloudFront fallback returns 404 → no docs
+    assert len(docs) == 0
+
+
+def test_stage_r0_cdn_scoring_ranks_cdn_higher(tmp_path):
+    """Documents from known CDN domains should rank higher."""
+    docs = [
+        {"url": "https://random.com/report.pdf", "type": "annual_report"},
+        {"url": "https://q4cdn.com/company/report.pdf", "type": "annual_report"},
+        {"url": "https://yastatic.net/company/report.pdf", "type": "presentation"},
+    ]
+    sorted_docs = stage_mod._r0_score_and_sort(docs)
+    # CDN docs should come first
+    assert "q4cdn.com" in sorted_docs[0]["url"] or "yastatic.net" in sorted_docs[0]["url"]
+
+
+def test_stage_r0_ir_page_parse_extracts_pdf_links(
+    tmp_path, monkeypatch, silent_logger
+):
+    """IR page parser should extract PDF links from HTML."""
+    import types
+    # Must be > 500 chars and have more <a> than <script> tags to pass SPA check
+    filler = "<!-- " + "x" * 500 + " -->"
+    html = f'''
+    <html><body>
+    {filler}
+    <a href="/docs/annual_report_2024.pdf">Annual Report 2024</a>
+    <a href="/docs/presentation_2024.pdf">Investor Presentation 2024</a>
+    <a href="/page.html">Not a PDF</a>
+    <a href="/about">About us</a>
+    </body></html>
+    '''
+
+    class FakeResponse:
+        status_code = 200
+        text = html
+
+    fake_requests = types.SimpleNamespace(
+        get=lambda url, **kw: FakeResponse(),
+        head=lambda url, **kw: types.SimpleNamespace(status_code=404, headers={}),
+    )
+    monkeypatch.setattr(stage_mod, "requests", fake_requests)
+    monkeypatch.setattr(stage_mod, "_r0_validate_url", lambda url, logger, timeout=10: url.endswith(".pdf"))
+
+    meta = stage_mod._R0Meta("RU", [], ir_pages=["https://company.com/investors/"])
+    docs = stage_mod._r0_parse_ir_pages(meta, "TestCo", silent_logger)
+
+    assert len(docs) == 2
+    assert all(".pdf" in d["url"] for d in docs)
+
+
+def test_stage_r0_manual_override_ir_pdf_url(
+    tmp_path, monkeypatch, make_args, silent_logger, prompts_dir
+):
+    """--ir-pdf-url should bypass all discovery steps."""
+    company_dir = tmp_path / "research" / "acme"
+    company_dir.mkdir(parents=True)
+
+    downloaded_urls = []
+
+    def fake_download(url, dest, logger):
+        downloaded_urls.append(url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"%PDF")
+        return dest
+
+    # Disable all network and Claude
+    monkeypatch.setattr(stage_mod, "DDGS", None)
+    monkeypatch.setattr(stage_mod, "requests", None)
+    monkeypatch.setattr(stage_mod, "call_claude", lambda *a, **kw: None)
+    monkeypatch.setattr(stage_mod, "download_pdf", fake_download)
+
+    args = make_args(tmp_path)
+    args.ir_pdf_url = "https://example.com/direct_report.pdf"
+    result = stage_mod.stage_r0_discover_ir("Acme", company_dir, args, silent_logger, prompts_dir)
+
+    assert len(downloaded_urls) == 1
+    assert downloaded_urls[0] == "https://example.com/direct_report.pdf"
+
+
+def test_stage_r0_deterministic_urls_validated(
+    tmp_path, monkeypatch, make_args, silent_logger, prompts_dir
+):
+    """Deterministic URL builder should HEAD-check URLs and use validated ones."""
+    import types
+    company_dir = tmp_path / "research" / "sap"
+    company_dir.mkdir(parents=True)
+
+    validated_urls = []
+
+    class FakeResponse:
+        status_code = 200
+        headers = {"content-type": "application/pdf"}
+
+    def fake_head(url, **kw):
+        validated_urls.append(url)
+        return FakeResponse()
+
+    def fake_download(url, dest, logger):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"%PDF")
+        return dest
+
+    fake_requests = types.SimpleNamespace(
+        head=fake_head,
+        get=lambda url, **kw: types.SimpleNamespace(status_code=404, text=""),
+    )
+    monkeypatch.setattr(stage_mod, "requests", fake_requests)
+    monkeypatch.setattr(stage_mod, "DDGS", None)
+    monkeypatch.setattr(stage_mod, "call_claude", lambda *a, **kw: None)
+    monkeypatch.setattr(stage_mod, "download_pdf", fake_download)
+
+    args = make_args(tmp_path)
+    result = stage_mod.stage_r0_discover_ir("SAP", company_dir, args, silent_logger, prompts_dir)
+
+    assert len(validated_urls) > 0
+    assert any("sap" in url.lower() for url in validated_urls)
+    assert len(result) > 0
+
+
+def test_stage_r0_deterministic_fallback_to_ddg(
+    tmp_path, monkeypatch, make_args, silent_logger, prompts_dir
+):
+    """If deterministic URLs are invalid, pipeline should continue to DDG."""
+    import types
+    company_dir = tmp_path / "research" / "sap"
+    company_dir.mkdir(parents=True)
+
+    class FakeDDGS:
+        def __init__(self, timeout=30):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def text(self, query, max_results=5):
+            return [{"href": "https://sap.com/fallback_report.pdf", "title": "Fallback", "body": ""}]
+
+    # HEAD returns 404 → deterministic fails
+    fake_requests = types.SimpleNamespace(
+        head=lambda url, **kw: types.SimpleNamespace(status_code=404, headers={}),
+        get=lambda url, **kw: types.SimpleNamespace(status_code=404, text=""),
+    )
+    monkeypatch.setattr(stage_mod, "requests", fake_requests)
+    monkeypatch.setattr(stage_mod, "_r0_validate_url", lambda url, logger, timeout=10: url.endswith("fallback_report.pdf"))
+    monkeypatch.setattr(stage_mod, "DDGS", FakeDDGS)
+    monkeypatch.setattr(stage_mod, "call_claude", lambda *a, **kw: None)
+    monkeypatch.setattr(stage_mod, "download_pdf",
+                        lambda url, dest, logger: (dest.parent.mkdir(parents=True, exist_ok=True),
+                                                   dest.write_bytes(b"%PDF"), dest)[-1])
+
+    args = make_args(tmp_path)
+    result = stage_mod.stage_r0_discover_ir("SAP", company_dir, args, silent_logger, prompts_dir)
+
+    assert len(result) >= 1
 
 
 def test_stage_r1_r2_short_doc_converts_all(tmp_path, monkeypatch, make_args, silent_logger, prompts_dir):
@@ -972,6 +1546,9 @@ def test_stage_r0_truncates_to_six_documents(tmp_path, monkeypatch, make_args, s
     ])
     downloads = []
 
+    # Disable DDG and requests so Claude fallback provides 8 docs (should be truncated to 6)
+    monkeypatch.setattr(stage_mod, "DDGS", None)
+    monkeypatch.setattr(stage_mod, "requests", None)
     monkeypatch.setattr(stage_mod, "call_claude", lambda *a, **kw: response_json)
     monkeypatch.setattr(
         stage_mod,
@@ -1293,6 +1870,56 @@ def test_postprocess_citations_footnotes_parseable_by_stage7():
     assert parsed["footnotes"][1]["has_location"] is True
     assert parsed["footnotes"][2]["files"] == ["article.md"]
     assert parsed["footnotes"][2]["evidence"] == "inferred"
+
+
+def test_postprocess_citations_normalizes_src_path_to_basename():
+    import logging
+    logger = logging.getLogger("test_pp_path")
+    logger.handlers = [logging.NullHandler()]
+
+    text = "Growth [SRC: Materials/Articles/report.md, строки 8-12, DIRECT]"
+    result = stage_mod._postprocess_citations(text, logger)
+
+    assert "`report.md`" in result
+    assert "Materials/Articles/report.md" not in result
+
+
+def test_parse_strategy_citations_normalizes_relative_paths():
+    parsed = core_mod.parse_strategy_citations(
+        "## 1. WINNING ASPIRATION\nClaim[^1]\n\n[^1]: [SUPPORTED] `Materials/Articles/report.md`, строки 8-12"
+    )
+
+    assert parsed["footnotes"][1]["files"] == ["report.md"]
+
+
+def test_repair_citation_artifact_retries_with_cited_files_only(
+    tmp_path, monkeypatch, make_args, silent_logger,
+):
+    report = tmp_path / "Materials" / "Articles" / "report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("line 1\nline 2\nline 3\n", encoding="utf-8")
+    other = tmp_path / "other.md"
+    other.write_text("unused\n", encoding="utf-8")
+
+    captured = {}
+
+    def fake_call_with_files(prompt, file_paths, *args, **kwargs):
+        captured["files"] = [p.name for p in file_paths]
+        return "Fact[^1]\n\n## Sources\n[^1]: `report.md`, строки 1-2"
+
+    monkeypatch.setattr(stage_mod, "call_claude_with_files", fake_call_with_files)
+
+    repaired, ok, issues = stage_mod._repair_citation_artifact(
+        "Fact[^1]\n\n## Sources\n[^1]: `Materials/Articles/report.md`",
+        args=make_args(tmp_path),
+        logger=silent_logger,
+        materials=[report, other],
+    )
+
+    assert ok is True
+    assert issues == []
+    assert captured["files"] == ["report.md"]
+    assert "`report.md`, строки 1-2" in repaired
 
 
 def test_validate_citation_artifact_requires_location_and_evidence():

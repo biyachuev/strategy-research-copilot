@@ -73,6 +73,14 @@ def make_args():
             future_timeout=src2.FUTURE_TIMEOUT,
             http_max_bytes=src2.HTTP_MAX_BYTES,
             search_results_per_query=src2.SEARCH_RESULTS_PER_QUERY,
+            pass1_workers=3,
+            stage4_workers=2,
+            stage4_min_local_files=3,
+            skip_research=False,
+            r0_claude_timeout=120,
+            ir_domain=None,
+            ir_url=None,
+            ir_pdf_url=None,
         )
         args.processing_dir.mkdir(parents=True, exist_ok=True)
         return args
