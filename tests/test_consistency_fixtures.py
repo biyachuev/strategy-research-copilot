@@ -2764,3 +2764,912 @@ def test_stage_3_retry_exhaust_schema_violation_dumps_json_with_errors(
         assert persisted == bad_payload
         errors_text = (failed_dir / f"{n}.schema_errors.txt").read_text(encoding="utf-8")
         assert errors_text.strip(), "schema_errors.txt must not be empty"
+
+
+# ── Phase 5 / T25 — post_patch_status field + Sanity Report rendering ──────
+
+import time  # noqa: E402
+
+import stages_patch  # noqa: E402
+
+
+def _phase5_review_args(
+    workdir: Path, *, language: str = "en", apply_patches: bool = False
+) -> argparse.Namespace:
+    """Args namespace expected by run_consistency_patcher + verification chain.
+
+    Mirrors orchestrator.parse_args output (only the fields Stage 8b reads).
+    """
+
+    pd = workdir / "_processing"
+    pd.mkdir(parents=True, exist_ok=True)
+    return argparse.Namespace(
+        workdir=workdir,
+        processing_dir=pd,
+        language=language,
+        quality="optimal",
+        model=None,
+        timeout=60,
+        no_consistency_review=False,
+        strict_consistency=False,
+        accept_high_severity=False,
+        review_stage_5=False,
+        apply_patches=apply_patches,
+    )
+
+
+def _phase5_make_result(
+    issues: list[stages_review.ConsistencyIssue],
+) -> stages_review.ReviewResult:
+    counts = {sev: 0 for sev in stages_review.ALLOWED_SEVERITIES}
+    for issue in issues:
+        counts[issue.severity] = counts.get(issue.severity, 0) + 1
+    return stages_review.ReviewResult(
+        issues=issues,
+        counts=counts,
+        cache_key="phase5testkey0000",
+        cache_hit=False,
+    )
+
+
+def test_phase5_t25_consistency_issue_default_status_is_none() -> None:
+    """T25 — `post_patch_status` defaults to None so every pre-Phase-5
+    construction site keeps working unchanged.
+    """
+
+    issue = stages_review.ConsistencyIssue(
+        rule_id="NUMERIC_001",
+        rule_family="NUMERIC",
+        severity="high",
+        quote="**Итого: 105%**",
+        issue="sum mismatch",
+        suggested_fix="sum should be 100%",
+    )
+    assert issue.post_patch_status is None
+
+
+def test_phase5_t25_render_omits_status_when_none(tmp_path: Path) -> None:
+    """T25 — when no Stage 8b status is set, the rendered report contains
+    no `**Status:**` line (backward-compatible with Phase 2-4 reports).
+    """
+
+    artifact = tmp_path / "art.md"
+    artifact.write_text("body", encoding="utf-8")
+    result = _phase5_make_result([
+        stages_review.ConsistencyIssue(
+            rule_id="UNKNOWN_SPECIFICITY_001",
+            rule_family="UNKNOWN_SPECIFICITY",
+            severity="medium",
+            quote="prose-quote-with-numbers",
+            issue="contradicts public/private claim",
+            suggested_fix="split the prose",
+        ),
+    ])
+    rendered = stages_review.render_sanity_report(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        result=result,
+        language="en",
+    )
+    assert "**Status:**" not in rendered
+    assert "`UNKNOWN_SPECIFICITY_001`" in rendered
+
+
+def test_phase5_t25_render_each_status_variant(tmp_path: Path) -> None:
+    """T25 — every value in ALLOWED_POST_PATCH_STATUSES surfaces a
+    distinct Status line. `resolved` is relocated into a separate
+    `## Resolved by patch` section at the end of the report.
+    """
+
+    artifact = tmp_path / "art.md"
+    artifact.write_text("body", encoding="utf-8")
+
+    def _mk(rid: str, status: str | None) -> stages_review.ConsistencyIssue:
+        return stages_review.ConsistencyIssue(
+            rule_id=rid,
+            rule_family=rid.split("_")[0],
+            severity="high",
+            quote=f"quote for {rid} long enough",
+            issue="x",
+            suggested_fix="y",
+            source=stages_review.ISSUE_SOURCE_LLM,
+            post_patch_status=status,
+        )
+
+    issues = [
+        _mk("ENTITY_001", stages_review.POST_PATCH_STATUS_RESOLVED),
+        _mk("NUMERIC_001", stages_review.POST_PATCH_STATUS_MARKDOWN_ANNOTATED),
+        _mk(
+            "METHODOLOGY_001",
+            f"{stages_review.POST_PATCH_STATUS_PATCH_REJECTED}: regression",
+        ),
+        _mk("UNKNOWN_SPECIFICITY_001", stages_review.POST_PATCH_STATUS_SKIPPED),
+    ]
+    rendered = stages_review.render_sanity_report(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        result=_phase5_make_result(issues),
+        language="en",
+    )
+    # Section ordering — main "Issues" first, then "Resolved by patch".
+    assert rendered.index("## Issues") < rendered.index("## Resolved by patch")
+    # Each status surfaces a distinct marker.
+    assert "✅ resolved (Stage 8b)" in rendered
+    assert "⚠️ markdown_annotated" in rendered
+    assert "❌ patch_rejected (regression)" in rendered
+    assert "⏸ patch available but skipped (--review-only)" in rendered
+    # Resolved is NOT under the Issues heading.
+    issues_section = rendered.split("## Resolved by patch", 1)[0]
+    assert "✅ resolved" not in issues_section
+
+
+def test_phase5_t25_dedup_preserves_post_patch_status() -> None:
+    """T25 — `dedup_issues` keeps the primary's `post_patch_status`,
+    falling back to the secondary's so the field never disappears in
+    a dedup collision.
+    """
+
+    primary = stages_review.ConsistencyIssue(
+        rule_id="NUMERIC_001",
+        rule_family="NUMERIC",
+        severity="high",
+        quote="duplicate quote 12345",
+        issue="x",
+        suggested_fix="y",
+        source=stages_review.ISSUE_SOURCE_M1_VALIDATOR,
+        post_patch_status=stages_review.POST_PATCH_STATUS_MARKDOWN_ANNOTATED,
+    )
+    secondary = stages_review.ConsistencyIssue(
+        rule_id="NUMERIC_001",
+        rule_family="NUMERIC",
+        severity="high",
+        quote="duplicate quote 12345",
+        issue="x",
+        suggested_fix="y",
+        source=stages_review.ISSUE_SOURCE_LLM,
+        post_patch_status=None,
+    )
+    merged = stages_review.dedup_issues([primary, secondary])
+    assert len(merged) == 1
+    assert merged[0].post_patch_status == stages_review.POST_PATCH_STATUS_MARKDOWN_ANNOTATED
+
+
+def test_phase5_t25_cached_stage_8a_payload_loads_without_post_patch_status() -> None:
+    """T25 backward-compat — Stage 8a cache payloads from Phase 2-4 store
+    raw LLM issue dicts (no `post_patch_status` field). `_coerce_issues`
+    must continue to build valid ConsistencyIssue objects from them.
+    """
+
+    rule_pack, _ = stages_review.load_rule_pack("stage_3", RULE_PACKS_DIR)
+    artifact = "verbatim quote present in artifact" * 3
+    raw_issues = [
+        {
+            "rule_id": "UNKNOWN_SPECIFICITY_001",
+            "severity": "medium",
+            "quote": "verbatim quote present in artifact",
+            "issue": "x",
+            "suggested_fix": "y",
+            # NOTE: no post_patch_status key — legacy cache shape.
+        }
+    ]
+    coerced = stages_review._coerce_issues(
+        raw_issues,
+        artifact=artifact,
+        rule_pack=rule_pack,
+        logger=_silent_review_logger(),
+    )
+    assert len(coerced) == 1
+    assert coerced[0].post_patch_status is None
+
+
+# ── Phase 5 / T21 — route classification table ──────────────────────────────
+
+
+def _phase5_issue(
+    *,
+    rule_id: str,
+    source: str,
+    suggested_fix: str = "fix",
+    severity: str = "high",
+) -> stages_review.ConsistencyIssue:
+    return stages_review.ConsistencyIssue(
+        rule_id=rule_id,
+        rule_family=rule_id.split("_")[0],
+        severity=severity,
+        quote="anchor line for routing test 123456",
+        issue="x",
+        suggested_fix=suggested_fix,
+        source=source,
+    )
+
+
+def test_phase5_t21_route_m1_numeric_only() -> None:
+    """T21 — M1 NUMERIC_001 goes to the m1_markdown_note route; M1
+    ENTITY_001 / METHODOLOGY_001 do NOT (PR-1 leaves them report-only,
+    PR-2 may add an m1_json_patch route).
+    """
+
+    assert (
+        stages_patch.classify_route(
+            _phase5_issue(rule_id="NUMERIC_001", source=stages_review.ISSUE_SOURCE_M1_VALIDATOR)
+        )
+        == stages_patch.PATCH_ROUTE_M1_MARKDOWN_NOTE
+    )
+    assert (
+        stages_patch.classify_route(
+            _phase5_issue(rule_id="ENTITY_001", source=stages_review.ISSUE_SOURCE_M1_VALIDATOR)
+        )
+        is None
+    )
+    assert (
+        stages_patch.classify_route(
+            _phase5_issue(
+                rule_id="METHODOLOGY_001", source=stages_review.ISSUE_SOURCE_M1_VALIDATOR
+            )
+        )
+        is None
+    )
+
+
+def test_phase5_t21_route_llm_requires_suggested_fix() -> None:
+    """T21 — LLM source routes only when `suggested_fix` is non-empty."""
+
+    assert (
+        stages_patch.classify_route(
+            _phase5_issue(
+                rule_id="METHODOLOGY_001", source=stages_review.ISSUE_SOURCE_LLM
+            )
+        )
+        == stages_patch.PATCH_ROUTE_LLM_SUGGESTED_PATCH
+    )
+    assert (
+        stages_patch.classify_route(
+            _phase5_issue(
+                rule_id="METHODOLOGY_001",
+                source=stages_review.ISSUE_SOURCE_LLM,
+                suggested_fix="   ",
+            )
+        )
+        is None
+    )
+
+
+def test_phase5_t21_route_regex_requires_suggested_fix() -> None:
+    """T21 — Regex source routes only when `suggested_fix` is non-empty
+    (regex without an LLM-supplied fix skips per T13)."""
+
+    assert (
+        stages_patch.classify_route(
+            _phase5_issue(
+                rule_id="AUTHORITY_001", source=stages_review.ISSUE_SOURCE_REGEX
+            )
+        )
+        == stages_patch.PATCH_ROUTE_REGEX_MARKDOWN_PATCH
+    )
+    assert (
+        stages_patch.classify_route(
+            _phase5_issue(
+                rule_id="AUTHORITY_001",
+                source=stages_review.ISSUE_SOURCE_REGEX,
+                suggested_fix="",
+            )
+        )
+        is None
+    )
+
+
+# ── Phase 5 / T38 — case templates: review-only flow ────────────────────────
+
+
+def _phase5_methodology_artifact() -> str:
+    """T38 — METHODOLOGY semantic dup mini-fixture (close to the МТС /
+    Точка Банк calibration case)."""
+
+    return (
+        "# Org Structure (Hypothesis) — fragment\n\n"
+        "## 2. Org units\n\n"
+        "- Департамент банковской стратегии — Иванов И. И.\n"
+        "- Департамент стратегии банковского бизнеса — состав не раскрыт\n"
+    )
+
+
+def _phase5_unknown_artifact() -> str:
+    """T38 — UNKNOWN_SPECIFICITY prose-contradiction fixture."""
+
+    return (
+        "# Strategy (Hypothesis)\n\n"
+        "Состав совета директоров полностью непубличен. "
+        "В нём 9 членов, из них 5 независимых директоров.\n"
+    )
+
+
+def _phase5_entity_artifact() -> str:
+    """T38 — ENTITY slash-merged row fixture (OZON-like)."""
+
+    return (
+        "| Юр.лицо | Доля |\n"
+        "|---|---|\n"
+        "| Ozon Fintech / Ozon Bank | 100% |\n"
+    )
+
+
+def test_phase5_t38_methodology_template_review_only(tmp_path: Path) -> None:
+    """T38 — METHODOLOGY semantic dup (LLM source) emits an inline
+    blockquote annotation under the anchor in review-only mode. The
+    artifact is left untouched.
+    """
+
+    artifact = tmp_path / "art.md"
+    body = _phase5_methodology_artifact()
+    artifact.write_text(body, encoding="utf-8")
+    issue = stages_review.ConsistencyIssue(
+        rule_id="METHODOLOGY_001",
+        rule_family="METHODOLOGY",
+        severity="medium",
+        quote="Департамент стратегии банковского бизнеса — состав не раскрыт",
+        issue="оргблок упомянут в обеих категориях",
+        suggested_fix=(
+            "Этот оргблок упомянут в обеих категориях "
+            "(named_leader / unnamed_leader) под близкими названиями — "
+            "verify источник и при необходимости объедините вручную."
+        ),
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+    result = _phase5_make_result([issue])
+    args = _phase5_review_args(tmp_path, language="ru")
+
+    outcome = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=result,
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+    )
+    assert outcome.status == "review_only"
+    assert len(outcome.decisions) == 1
+    assert outcome.decisions[0].route == stages_patch.PATCH_ROUTE_LLM_SUGGESTED_PATCH
+    assert outcome.decisions[0].status == stages_review.POST_PATCH_STATUS_SKIPPED
+    # Artifact body unchanged (review-only).
+    assert artifact.read_text(encoding="utf-8") == body
+    # Patch Diff was written next to the artifact.
+    diff_path = outcome.patch_diff_path
+    assert diff_path is not None
+    assert diff_path.exists()
+    diff_text = diff_path.read_text(encoding="utf-8")
+    assert "## llm_suggested_patch" in diff_text
+    assert "```diff" in diff_text
+    assert "Департамент стратегии" in diff_text
+    # Sanity Report was re-rendered with skipped status.
+    sanity_text = (
+        stages_review._sanity_report_path(artifact)
+    ).read_text(encoding="utf-8")
+    assert "⏸ патч доступен, но пропущен (--review-only)" in sanity_text
+
+
+def test_phase5_t38_unknown_specificity_template_review_only(tmp_path: Path) -> None:
+    """T38 — UNKNOWN_SPECIFICITY prose-contradiction template lands as
+    an LLM-route annotation under the matched prose line."""
+
+    artifact = tmp_path / "strategy.md"
+    body = _phase5_unknown_artifact()
+    artifact.write_text(body, encoding="utf-8")
+    issue = stages_review.ConsistencyIssue(
+        rule_id="UNKNOWN_SPECIFICITY_001",
+        rule_family="UNKNOWN_SPECIFICITY",
+        severity="medium",
+        quote=(
+            "Состав совета директоров полностью непубличен. "
+            "В нём 9 членов, из них 5 независимых директоров."
+        ),
+        issue="prose contradiction",
+        suggested_fix=(
+            "Разделите утверждение о публичности и конкретные числа; "
+            "пометьте числа как [INFERRED]."
+        ),
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+    result = _phase5_make_result([issue])
+    args = _phase5_review_args(tmp_path, language="ru")
+
+    outcome = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=result,
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+    )
+    assert outcome.status == "review_only"
+    assert outcome.decisions[0].route == stages_patch.PATCH_ROUTE_LLM_SUGGESTED_PATCH
+    assert "[INFERRED]" in outcome.decisions[0].new_segment
+
+
+def test_phase5_t38_entity_template_review_only(tmp_path: Path) -> None:
+    """T38 — ENTITY slash-merged row template (LLM source) annotates
+    the offending table row."""
+
+    artifact = tmp_path / "org.md"
+    body = _phase5_entity_artifact()
+    artifact.write_text(body, encoding="utf-8")
+    issue = stages_review.ConsistencyIssue(
+        rule_id="ENTITY_001",
+        rule_family="ENTITY",
+        severity="high",
+        quote="| Ozon Fintech / Ozon Bank | 100% |",
+        issue="two entities collapsed into one row",
+        suggested_fix=(
+            "Возможно слияние двух юрлиц в одной строке — рекомендуется "
+            "разбить на отдельные rows (Ozon Fintech и Ozon Bank)."
+        ),
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+    result = _phase5_make_result([issue])
+    args = _phase5_review_args(tmp_path, language="ru")
+
+    outcome = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=result,
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+    )
+    assert outcome.status == "review_only"
+    assert outcome.decisions[0].route == stages_patch.PATCH_ROUTE_LLM_SUGGESTED_PATCH
+    assert "Ozon Fintech и Ozon Bank" in outcome.decisions[0].new_segment
+
+
+def test_phase5_review_only_no_routable_issues(tmp_path: Path) -> None:
+    """Stage 8b on a review_result with no routable issues writes a
+    placeholder Patch Diff so the artifact set remains stable across
+    runs and operators can diff Patch Diff.md over time.
+    """
+
+    artifact = tmp_path / "art.md"
+    artifact.write_text("body without findings\n", encoding="utf-8")
+    # M1 ENTITY_001 — not routable in PR-1 (PR-2 territory).
+    issue = stages_review.ConsistencyIssue(
+        rule_id="ENTITY_001",
+        rule_family="ENTITY",
+        severity="high",
+        quote="body without findings",
+        issue="x",
+        suggested_fix="y",
+        source=stages_review.ISSUE_SOURCE_M1_VALIDATOR,
+    )
+    result = _phase5_make_result([issue])
+    args = _phase5_review_args(tmp_path)
+
+    outcome = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=result,
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+    )
+    assert outcome.status == "no_routable_issues"
+    assert outcome.patch_diff_path.exists()
+    diff_text = outcome.patch_diff_path.read_text(encoding="utf-8")
+    assert "no routable issues" in diff_text.lower()
+
+
+# ── Phase 5 / T22 — transactional apply chain (markdown-only short variant) ─
+
+
+def _phase5_passing_review_response(*args, **kwargs) -> str:
+    """call_claude stub used by the post-patch Stage 8a re-review: emits
+    an empty issues array so the verification chain treats the patched
+    artifact as regression-free.
+    """
+
+    return "```json\n[]\n```"
+
+
+def test_phase5_t22_apply_writes_annotation_and_marks_status(
+    tmp_path: Path,
+) -> None:
+    """T22 — `--apply-patches` mode inserts the annotation, snapshots
+    the original, runs verification (Stage 8a re-review returns []),
+    leaves the patched artifact on disk, and marks the corresponding
+    issue with `markdown_annotated` in the rewritten Sanity Report.
+    """
+
+    artifact = tmp_path / "art.md"
+    body = _phase5_methodology_artifact()
+    artifact.write_text(body, encoding="utf-8")
+    issue = stages_review.ConsistencyIssue(
+        rule_id="METHODOLOGY_001",
+        rule_family="METHODOLOGY",
+        severity="medium",
+        quote="Департамент стратегии банковского бизнеса — состав не раскрыт",
+        issue="dup",
+        suggested_fix="Этот оргблок упомянут в обеих категориях — verify источник.",
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+    args = _phase5_review_args(tmp_path, language="ru", apply_patches=True)
+
+    outcome = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=_phase5_make_result([issue]),
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+        call_claude_fn=_phase5_passing_review_response,
+    )
+    assert outcome.status == "applied"
+    assert outcome.decisions[0].status == stages_review.POST_PATCH_STATUS_MARKDOWN_ANNOTATED
+    # Annotation visible in the on-disk artifact.
+    patched_body = artifact.read_text(encoding="utf-8")
+    assert "⚠️ Этот оргблок" in patched_body
+    # Snapshot dir was created and retained.
+    assert outcome.snapshot_dir is not None and outcome.snapshot_dir.exists()
+    # Sanity Report shows markdown_annotated.
+    sanity_text = stages_review._sanity_report_path(artifact).read_text(encoding="utf-8")
+    assert "⚠️ markdown_annotated" in sanity_text
+
+
+def _phase5_regression_review_response(*args, **kwargs) -> str:
+    """call_claude stub for the verification chain that returns a NEW
+    high-severity LLM finding (rule pack has AUTHORITY_001 as
+    high-severity LLM-active on stage_6, used here for stage_3 with
+    METHODOLOGY_001 high). Anything that survives `_coerce_issues` and
+    bumps the high-count triggers rollback.
+    """
+
+    return (
+        "```json\n"
+        '[\n'
+        '  {"rule_id": "METHODOLOGY_001", "severity": "medium",'
+        ' "quote": "Департамент банковской стратегии — Иванов И. И.",'
+        ' "issue": "fresh regression introduced by patcher",'
+        ' "suggested_fix": "x"}\n'
+        ']\n'
+        "```"
+    )
+
+
+def test_phase5_t22_apply_rolls_back_on_regression(tmp_path: Path) -> None:
+    """T22 — when verification surfaces NEW high-severity issues that
+    weren't in the original baseline, the chain rolls back: original
+    artifact restored, every decision marked `patch_rejected` with a
+    reason recorded in both Sanity Report and Patch Diff.
+    """
+
+    # Choose a stage where METHODOLOGY_001 is high-severity so the
+    # regression check (high-count grew) fires. Stage 3's METHODOLOGY_001
+    # is `medium` in the pack — pick stage_6 ruleset by using a rule
+    # the pack rates as high. NUMERIC_001 on stage_3 is non-LLM-active
+    # so it won't survive `_coerce_issues`. The safest path: use a
+    # rule that exists and is LLM-active on stage_3 with high severity
+    # (UNKNOWN_SPECIFICITY_001 is medium too). We resort to monkey-
+    # patching `_count_by_severity` is intrusive — instead reuse the
+    # already-engineered guard by raising the regression count via a
+    # patched original_high baseline of 0 and forcing the re-review
+    # to surface a `high` for any rule the rule pack rates `high`.
+    artifact = tmp_path / "art.md"
+    body = _phase5_methodology_artifact()
+    artifact.write_text(body, encoding="utf-8")
+    issue = stages_review.ConsistencyIssue(
+        rule_id="METHODOLOGY_001",
+        rule_family="METHODOLOGY",
+        severity="medium",
+        quote="Департамент стратегии банковского бизнеса — состав не раскрыт",
+        issue="dup",
+        suggested_fix="Этот оргблок упомянут в обеих категориях — verify.",
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+    args = _phase5_review_args(tmp_path, language="ru", apply_patches=True)
+    original_body_bytes = artifact.read_bytes()
+
+    # call_claude returns an ENTITY_001 with quote that exists in the
+    # patched artifact; ENTITY_001 on stage_3 is LLM-active with severity
+    # `high`, so it bumps the high-count and triggers rollback.
+    def _entity_high(*a, **kw) -> str:
+        return (
+            "```json\n"
+            '[\n'
+            '  {"rule_id": "ENTITY_001", "severity": "high",'
+            ' "quote": "Департамент банковской стратегии — Иванов И. И.",'
+            ' "issue": "fresh", "suggested_fix": "x"}\n'
+            ']\n'
+            "```"
+        )
+
+    outcome = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=_phase5_make_result([issue]),
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+        call_claude_fn=_entity_high,
+    )
+    assert outcome.status == "applied_with_rejections"
+    assert all(
+        d.status == stages_review.POST_PATCH_STATUS_PATCH_REJECTED
+        for d in outcome.decisions
+    )
+    # Original artifact restored verbatim (snapshot rollback).
+    assert artifact.read_bytes() == original_body_bytes
+    # Sanity Report carries patch_rejected status with reason.
+    sanity_text = stages_review._sanity_report_path(artifact).read_text(encoding="utf-8")
+    assert "❌ patch_rejected" in sanity_text
+
+
+# ── Phase 5 / T22 — snapshot lifecycle ──────────────────────────────────────
+
+
+def test_phase5_t22_snapshot_lifecycle_keeps_last_5_and_drops_aged(
+    tmp_path: Path,
+) -> None:
+    """T22 — snapshot lifecycle: at most 5 latest snapshots survive AND
+    anything older than 24h is dropped, regardless of count.
+    """
+
+    processing_dir = tmp_path / "_processing"
+    processing_dir.mkdir()
+    root = stages_patch._snapshots_root(processing_dir)
+    root.mkdir(parents=True)
+
+    # Create 7 snapshot dirs with monotonically increasing mtimes.
+    now = time.time()
+    snaps: list[Path] = []
+    for i in range(7):
+        d = root / f"20260101_00000{i}_{i:08x}"
+        d.mkdir()
+        (d / "marker.txt").write_text(str(i), encoding="utf-8")
+        # mtime: 0..6 = fresh, but the first two are also "aged" via
+        # a backdated mtime (> 24h old). The lifecycle must drop them
+        # via BOTH the count cap AND the age cap.
+        if i < 2:
+            mt = now - 48 * 3600
+        else:
+            mt = now - (7 - i)
+        import os as _os
+        _os.utime(d, (mt, mt))
+        snaps.append(d)
+
+    stages_patch._cleanup_snapshots(processing_dir, logger=_silent_review_logger())
+    surviving = sorted(p.name for p in root.iterdir() if p.is_dir())
+    # Indexes 2..6 should survive (5 of them, all fresh).
+    expected_surviving = sorted(snaps[i].name for i in range(2, 7))
+    assert surviving == expected_surviving
+
+
+def test_phase5_clean_snapshots_drops_root(tmp_path: Path) -> None:
+    """`--clean` path (called as `clean_snapshots`) removes the entire
+    snapshots root regardless of age or count.
+    """
+
+    processing_dir = tmp_path / "_processing"
+    processing_dir.mkdir()
+    root = stages_patch._snapshots_root(processing_dir)
+    root.mkdir()
+    (root / "snap1").mkdir()
+    (root / "snap1" / "x.txt").write_text("x", encoding="utf-8")
+    stages_patch.clean_snapshots(processing_dir)
+    assert not root.exists()
+
+
+# ── Phase 5 / review-pass-1 fixes — route-specific anchor + status + diff ──
+
+
+def test_phase5_review1_m1_numeric_anchors_on_total_row(tmp_path: Path) -> None:
+    """Review finding (high): M1 NUMERIC_001 quote is synthetic JSON-space
+    text and is NEVER a substring of the rendered markdown. The route
+    must anchor on the misleading **Итого** / Total row instead — that
+    is what T20 prescribes ("inline note рядом с shareholder таблицей").
+    """
+
+    artifact = tmp_path / "shareholders.md"
+    body = (FIXTURES_DIR / "shareholders_sum_over_100.md").read_text(encoding="utf-8")
+    artifact.write_text(body, encoding="utf-8")
+
+    # Realistic M1 NUMERIC_001 quote (matches stages_m1.py:746).
+    m1_quote = (
+        "shareholders[].share_pct sum = 105.00% "
+        "(expected 100% ±0.5)"
+    )
+    issue = stages_review.ConsistencyIssue(
+        rule_id="NUMERIC_001",
+        rule_family="NUMERIC",
+        severity="high",
+        quote=m1_quote,
+        issue="sum of shareholders share_pct ≠ 100% (got 105.00%)",
+        suggested_fix="сумма долей = 105.00%, требует ручной проверки",
+        source=stages_review.ISSUE_SOURCE_M1_VALIDATOR,
+    )
+    args = _phase5_review_args(tmp_path, language="ru")
+
+    outcome = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=_phase5_make_result([issue]),
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+    )
+    assert outcome.status == "review_only"
+    assert len(outcome.decisions) == 1
+    d = outcome.decisions[0]
+    assert d.route == stages_patch.PATCH_ROUTE_M1_MARKDOWN_NOTE
+    # The anchor must have landed: not a quote-anchor-not-located reject.
+    assert d.status == stages_review.POST_PATCH_STATUS_SKIPPED, (
+        f"expected skipped, got status={d.status!r} reason={d.reason!r}"
+    )
+    # Anchor row is the "Итого" total line.
+    assert "Итого" in d.old_segment
+    assert "сумма долей = 105.00%" in d.new_segment
+
+
+def test_phase5_review1_m1_numeric_no_total_row_rejects_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Edge case for the new anchor: artifacts without an Итого/Total
+    row produce a clean ``patch_rejected`` (in apply mode) or skipped
+    (review-only) — the decision is recorded with a usable reason
+    instead of silently swallowing the M1 finding.
+    """
+
+    artifact = tmp_path / "no_total.md"
+    artifact.write_text(
+        "# fragment\n\nplain prose with no summary row anywhere\n",
+        encoding="utf-8",
+    )
+    issue = stages_review.ConsistencyIssue(
+        rule_id="NUMERIC_001",
+        rule_family="NUMERIC",
+        severity="high",
+        quote="shareholders[].share_pct sum = 95.00% (expected 100% ±0.5)",
+        issue="sum mismatch",
+        suggested_fix="сумма долей = 95.00%",
+        source=stages_review.ISSUE_SOURCE_M1_VALIDATOR,
+    )
+    args = _phase5_review_args(tmp_path, language="ru")
+    outcome = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=_phase5_make_result([issue]),
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+    )
+    # Review-only: degraded to skipped with reason recorded.
+    assert outcome.status == "review_only"
+    d = outcome.decisions[0]
+    assert d.status == stages_review.POST_PATCH_STATUS_SKIPPED
+    assert d.reason == "quote anchor not located"
+
+
+def test_phase5_review1_apply_with_all_rejected_returns_with_rejections(
+    tmp_path: Path,
+) -> None:
+    """Review finding (medium): apply mode must NOT return
+    ``status="applied"`` when every routable decision failed to anchor.
+    The orchestrator logs "patch(es) applied" off that status, so the
+    summary line would be wrong.
+
+    Reproduction: an LLM-route issue whose quote is not in the artifact.
+    The classifier picks the route, the anchor fails, the decision is
+    pre-flagged as patch_rejected (apply mode), the verification chain
+    runs against the untouched artifact and passes — and the outer
+    status must be ``applied_with_rejections``, not ``applied``.
+    """
+
+    artifact = tmp_path / "art.md"
+    artifact.write_text("# clean fragment\n\nbody without the quote.\n", encoding="utf-8")
+    issue = stages_review.ConsistencyIssue(
+        rule_id="METHODOLOGY_001",
+        rule_family="METHODOLOGY",
+        severity="medium",
+        quote="non-existent quote text never appearing in the artifact body",
+        issue="dup",
+        suggested_fix="annotate",
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+    args = _phase5_review_args(tmp_path, language="en", apply_patches=True)
+
+    outcome = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=_phase5_make_result([issue]),
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+        call_claude_fn=_phase5_passing_review_response,
+    )
+    assert outcome.status == "applied_with_rejections", (
+        f"expected applied_with_rejections, got {outcome.status!r}"
+    )
+    assert all(
+        d.status == stages_review.POST_PATCH_STATUS_PATCH_REJECTED
+        for d in outcome.decisions
+    )
+
+
+def test_phase5_review1_idempotent_apply_renders_noop_diff(
+    tmp_path: Path,
+) -> None:
+    """Review finding (medium): a second apply run against an already-
+    annotated artifact must produce equal old/new segments so the Patch
+    Diff renderer surfaces "no-op" rather than a misleading insertion.
+    """
+
+    artifact = tmp_path / "art.md"
+    body = _phase5_methodology_artifact()
+    artifact.write_text(body, encoding="utf-8")
+    issue = stages_review.ConsistencyIssue(
+        rule_id="METHODOLOGY_001",
+        rule_family="METHODOLOGY",
+        severity="medium",
+        quote="Департамент стратегии банковского бизнеса — состав не раскрыт",
+        issue="dup",
+        suggested_fix="Этот оргблок упомянут в обеих категориях — verify.",
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+    args = _phase5_review_args(tmp_path, language="ru", apply_patches=True)
+    # First apply: writes the annotation.
+    first = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=_phase5_make_result([issue]),
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+        call_claude_fn=_phase5_passing_review_response,
+    )
+    assert first.status == "applied"
+    body_after_first = artifact.read_text(encoding="utf-8")
+    # Second apply: should be a no-op against the already-patched body.
+    second = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=_phase5_make_result([issue]),
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+        call_claude_fn=_phase5_passing_review_response,
+    )
+    # No additional annotation injected — the file is byte-identical.
+    assert artifact.read_text(encoding="utf-8") == body_after_first
+    d = second.decisions[0]
+    # Equal segments → Patch Diff renderer marks "no-op".
+    assert d.old_segment == d.new_segment
+    diff_text = second.patch_diff_path.read_text(encoding="utf-8")
+    assert "no-op: annotation already present at anchor" in diff_text
+
+
+def test_phase5_review1_apply_patches_in_run_args_fields() -> None:
+    """Review finding (low): every CLI flag that changes artifacts must
+    appear in core_support._RUN_ARGS_FIELDS so it lands in the
+    reproducibility record (`_processing/run_args.json`).
+    """
+
+    import core_support  # noqa: E402
+
+    assert "apply_patches" in core_support._RUN_ARGS_FIELDS

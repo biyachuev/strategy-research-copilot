@@ -2233,6 +2233,7 @@ _RUN_ARGS_FIELDS = (
     "strict_consistency",
     "accept_high_severity",
     "review_stage_5",
+    "apply_patches",
 )
 
 

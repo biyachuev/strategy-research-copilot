@@ -94,6 +94,22 @@ ALLOWED_ISSUE_SOURCES: tuple[str, ...] = (
 )
 
 
+# Phase 5 (T25): post-patch status emitted by Stage 8b. ``None`` for
+# read-only paths (Stage 8a alone, or stages where Stage 8b was skipped
+# entirely). Stage 8b sets it on every issue it inspects, even when the
+# verdict is "no route" — see ``stages_patch.run_consistency_patcher``.
+POST_PATCH_STATUS_RESOLVED = "resolved"
+POST_PATCH_STATUS_MARKDOWN_ANNOTATED = "markdown_annotated"
+POST_PATCH_STATUS_PATCH_REJECTED = "patch_rejected"
+POST_PATCH_STATUS_SKIPPED = "skipped"
+ALLOWED_POST_PATCH_STATUSES: tuple[str, ...] = (
+    POST_PATCH_STATUS_RESOLVED,
+    POST_PATCH_STATUS_MARKDOWN_ANNOTATED,
+    POST_PATCH_STATUS_PATCH_REJECTED,
+    POST_PATCH_STATUS_SKIPPED,
+)
+
+
 @dataclass(frozen=True)
 class ConsistencyIssue:
     rule_id: str
@@ -106,6 +122,12 @@ class ConsistencyIssue:
     # call sites and cached payloads (which never had the field) on the
     # LLM branch — only the new lint path sets it explicitly.
     source: str = ISSUE_SOURCE_LLM
+    # Phase 5 / T25: post-patch verdict emitted by Stage 8b. ``None`` means
+    # Stage 8b did not touch this issue (default for cached Stage 8a-only
+    # payloads pre-Phase-5). The label may optionally carry a reason
+    # suffixed by ``": <reason>"`` for ``patch_rejected`` (the reason text
+    # surfaces in the rendered Sanity-check Report).
+    post_patch_status: str | None = None
 
 
 @dataclass
@@ -610,6 +632,11 @@ def dedup_issues(issues: list[ConsistencyIssue]) -> list[ConsistencyIssue]:
             issue=primary.issue or secondary.issue,
             suggested_fix=primary.suggested_fix or secondary.suggested_fix,
             source=primary.source,
+            # T25: if either entry already carries a post-patch status
+            # (Stage 8b ran and pre-merged it back into the issue list),
+            # the primary's verdict wins; fall back to the secondary's so
+            # status is not lost on a dedup-time collision.
+            post_patch_status=primary.post_patch_status or secondary.post_patch_status,
         )
         result[seen[key]] = merged
     return result
@@ -872,13 +899,22 @@ def render_sanity_report(
         key=lambda i: (SEVERITY_ORDER.get(i.severity, 99), i.rule_id),
     )
     issues_label = "Issues" if not is_ru else "Нестыковки"
+    resolved_label = (
+        "Resolved by patch" if not is_ru else "Устранены патчем"
+    )
     quote_label = "Quote" if not is_ru else "Цитата"
     suggestion_label = "Suggested fix" if not is_ru else "Предлагаемая правка"
     source_label = "Source" if not is_ru else "Источник"
+    status_label = "Status" if not is_ru else "Статус"
 
-    lines.append(f"## {issues_label}")
-    lines.append("")
-    for idx, issue in enumerate(sorted_issues, 1):
+    # T25: split issues into the main "Issues" section and the trailing
+    # "Resolved by patch" section. Resolved entries are kept in the
+    # report so the operator can audit what Stage 8b changed, but they
+    # do not pollute the active-issues list.
+    active_issues = [i for i in sorted_issues if i.post_patch_status != POST_PATCH_STATUS_RESOLVED]
+    resolved_issues = [i for i in sorted_issues if i.post_patch_status == POST_PATCH_STATUS_RESOLVED]
+
+    def _render_issue_block(idx: int, issue: ConsistencyIssue) -> None:
         lines.append(
             f"### {idx}. `{issue.rule_id}` — {issue.severity.upper()}"
         )
@@ -889,6 +925,39 @@ def render_sanity_report(
         # judgment they should weight differently.
         lines.append(f"**{source_label}:** `{issue.source}`")
         lines.append("")
+        # T25: post-patch status — render only when Stage 8b set one.
+        # Format per T25 table, with optional reason suffix encoded as
+        # ``"<status>: <reason>"`` in the stored field.
+        if issue.post_patch_status:
+            status_value = issue.post_patch_status
+            reason: str = ""
+            if ":" in status_value:
+                head, _, tail = status_value.partition(":")
+                status_value = head.strip()
+                reason = tail.strip()
+            if status_value == POST_PATCH_STATUS_RESOLVED:
+                rendered = "✅ resolved (Stage 8b)"
+            elif status_value == POST_PATCH_STATUS_MARKDOWN_ANNOTATED:
+                rendered = (
+                    "⚠️ markdown_annotated — JSON-level issue persists; "
+                    "manual fix required"
+                    if not is_ru
+                    else "⚠️ markdown_annotated — JSON-level проблема "
+                    "сохраняется; нужна ручная правка"
+                )
+            elif status_value == POST_PATCH_STATUS_PATCH_REJECTED:
+                base = "❌ patch_rejected"
+                rendered = f"{base} ({reason})" if reason else base
+            elif status_value == POST_PATCH_STATUS_SKIPPED:
+                rendered = (
+                    "⏸ patch available but skipped (--review-only)"
+                    if not is_ru
+                    else "⏸ патч доступен, но пропущен (--review-only)"
+                )
+            else:
+                rendered = status_value
+            lines.append(f"**{status_label}:** {rendered}")
+            lines.append("")
         if issue.issue:
             lines.append(issue.issue)
             lines.append("")
@@ -901,6 +970,17 @@ def render_sanity_report(
         if issue.suggested_fix:
             lines.append(f"**{suggestion_label}:** {issue.suggested_fix}")
             lines.append("")
+
+    if active_issues:
+        lines.append(f"## {issues_label}")
+        lines.append("")
+        for idx, issue in enumerate(active_issues, 1):
+            _render_issue_block(idx, issue)
+    if resolved_issues:
+        lines.append(f"## {resolved_label}")
+        lines.append("")
+        for idx, issue in enumerate(resolved_issues, 1):
+            _render_issue_block(idx, issue)
     return "\n".join(lines).rstrip() + "\n"
 
 

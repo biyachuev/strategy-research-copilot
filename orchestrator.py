@@ -57,6 +57,7 @@ from stages import (
     stage_7_confidence,
 )
 from stages_review import run_consistency_review
+from stages_patch import run_consistency_patcher
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -289,6 +290,18 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    # ── Stage 8b — Internal Consistency Auto-Patch (Phase 5 PR-1) ──────────
+    parser.add_argument(
+        "--apply-patches",
+        action="store_true",
+        help=(
+            "Stage 8b: apply markdown-annotation patches transactionally "
+            "(snapshot + verification + rollback on regression). Default is "
+            "review-only — Stage 8b emits a Patch Diff artifact but does "
+            "NOT modify the original markdown."
+        ),
+    )
+
     args = parser.parse_args()
     for field in (
         "timeout",
@@ -391,6 +404,47 @@ def _run_stage_8a_review(
             stage_number,
             outcome.report_path.name if outcome.report_path else "Sanity-check Report",
         )
+
+    # Phase 5 PR-1: Stage 8b auto-patcher (annotation-first, markdown-only).
+    # Runs after every successful Stage 8a so the Patch Diff artifact
+    # sits next to the Sanity-check Report. Default is review-only —
+    # the artifact is left untouched unless --apply-patches is set.
+    if outcome.result is not None:
+        patch_outcome = run_consistency_patcher(
+            stage_id=stage_id,
+            artifact_path=artifact_path,
+            review_result=outcome.result,
+            args=args,
+            logger=logger,
+            prompts_dir=prompts_dir,
+            rule_packs_dir=rule_packs_dir,
+            glossary_path=glossary_path,
+            precomputed_issues=precomputed_issues,
+        )
+        if patch_outcome.status == "applied":
+            logger.info(
+                "Stage %d Stage 8b: %d patch(es) applied — see %s.",
+                stage_number,
+                len(patch_outcome.decisions),
+                patch_outcome.patch_diff_path.name
+                if patch_outcome.patch_diff_path else "Patch Diff.md",
+            )
+        elif patch_outcome.status == "applied_with_rejections":
+            logger.warning(
+                "Stage %d Stage 8b: patch chain rolled back — see %s.",
+                stage_number,
+                patch_outcome.patch_diff_path.name
+                if patch_outcome.patch_diff_path else "Patch Diff.md",
+            )
+        elif patch_outcome.status == "review_only" and patch_outcome.decisions:
+            logger.info(
+                "Stage %d Stage 8b (review-only): %d routable patch(es) — "
+                "see %s; pass --apply-patches to apply.",
+                stage_number,
+                len(patch_outcome.decisions),
+                patch_outcome.patch_diff_path.name
+                if patch_outcome.patch_diff_path else "Patch Diff.md",
+            )
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

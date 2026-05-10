@@ -1198,6 +1198,30 @@ annotation/report-first; routing table в T21 отражает это поряд
   prod-прогоны, Phase 4.6) добавляются как T38.x по тому же формату
   (Route / Markdown patch / Что НЕ трогать).
 
+- **T43. Phase 5 PR-1 known limitation — `m1_markdown_note` anchor —
+  «первый Итого/Total в артефакте».** В PR-1 anchor для NUMERIC_001
+  поиск идёт по первому совпадению regex'а `\b(итого|total)\b` в
+  markdown-артефакте. Это покрывает Stage 3 happy-path (один
+  shareholder table → один Итого), но если Stage 3b или (позже)
+  Stage 5b начнут рендерить несколько total-строк ДО shareholder
+  table'а (например, executive compensation totals, performance
+  totals), annotation ляжет не туда.
+
+  Mitigation на момент калибровки:
+  - **Detect:** в Phase 5 calibration runs смотреть на Patch Diff —
+    если `m1_markdown_note` ложится на нерелевантную row, фиксировать
+    как T43.x case.
+  - **Fix path:** добавить контекст-aware anchor — искать первый
+    Итого ПОСЛЕ shareholder-table header (`| Акционер | Доля |` или
+    аналог), либо нести anchor-метаданные из 3b как hidden HTML
+    comment (`<!-- m1-numeric-anchor -->`).
+  - **Severity:** non-blocking для PR-1, но stage-gate перед PR-2 /
+    Phase 5 calibration на 3+ prod-прогонах.
+
+  Reason: PR-1 — annotation-first; ложный anchor не разрушает данные,
+  но снижает signal-to-noise в Sanity Report. Калибровка должна это
+  поймать раньше, чем оператор перестанет читать Patch Diff.
+
 ### Phase 4.6 — M1 для Stage 5 (НЕ блокирует Phase 5)
 
 > **Numbering note (rev. 5.3):** исходно этот блок имел теги T25-T28
