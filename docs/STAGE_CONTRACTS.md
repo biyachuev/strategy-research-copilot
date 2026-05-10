@@ -319,7 +319,10 @@ Build the organizational structure document.
 
 ### Output
 
-- `Org Structure {company}.md`
+- `Org Structure (Hypothesis) {company}.md`
+- side-channel return to the orchestrator: `(artifact_path,
+  M1ValidationOutcome)` tuple (Phase 4). M1 findings are surfaced to
+  Stage 8a via ``run_consistency_review(precomputed_issues=...)``.
 
 ### Output Contract
 
@@ -329,18 +332,68 @@ Expected content should cover, where available:
 - business lines / reporting lines
 - recent appointments or departures
 
-Two execution modes:
-- single-pass when corpus fits context
-- two-pass when corpus exceeds context threshold
+Execution pipeline (Phase 4):
 
-In two-pass mode:
-- pass 1 extracts people, roles, departments, reporting lines
-- pass 2 synthesizes final output
+1. **Stage 3a — JSON extraction.** LLM call (single-pass or two-pass
+   depending on corpus size) returns a structured payload conforming
+   to the schema documented in `prompts/stage_3a_org_structure_json.md`:
+   `entities[]` (canonical registry with globally-unique `entity_id`),
+   `shareholders[]`, `executives[]`, `circles[]`, `appointments[]`,
+   `external_speakers[]`, and `metadata`.
+2. **Schema validation.** `stages_m1.parse_and_validate_schema` checks
+   key presence, types, required-field invariants, evidence-quote
+   minimum length, `entity_id`/`entity_id_ref` referential integrity,
+   `entity_type` enum, etc. Failure is recoverable: the orchestrator
+   retries 3a with structured feedback, up to `MAX_STAGE_3A_RETRIES = 2`
+   attempts total.
+3. **M1 domain validator.** `stages_m1.validate_stage_3_entities`
+   runs three deterministic checks:
+   - **ENTITY_001:** duplicate entities via alias-set intersection or
+     case/whitespace-normalised legal_name match → blocking high.
+   - **NUMERIC_001:** sum of `shareholders[].share_pct` within
+     100% ±0.5pp. Mismatch without any disclaimer (`data_completeness ==
+     "full"`, no row with `is_partial: true`, no meaningful
+     `metadata.notes`) → blocking high. With a disclaimer →
+     non-blocking medium. Placeholders like `"-"` / `"n/a"` do NOT
+     count as disclaimers.
+   - **METHODOLOGY_001:** the same org unit (normalised `unit_name`)
+     appearing under both `category="named_leader"` and
+     `category="unnamed_leader"` rows of `circles[]` → blocking high.
+     A complementary entity-overlap check (the same `entity_id`
+     appearing both as a `named_leader` and as an `unnamed_member`
+     across circles) is also reported as METHODOLOGY_001 blocking
+     high; a fixture may trigger one or both branches.
+
+   Setup-level errors (missing required rule in pack, invalid
+   severity) raise `ValueError` and the stage fails — same path as
+   malformed YAML in Phase 2 / broken regex in Phase 3.
+4. **Retry-on-blocking-finding.** Any blocking M1 finding sends the
+   stage back to 3a with `render_blocking_feedback(outcome)` appended
+   to the prompt. Same retry budget as schema failure.
+5. **Stage 3b — markdown render.** Once a payload passes both checks
+   without blocking findings, a single LLM call against
+   `prompts/stage_3b_org_structure_render.md` produces the final
+   markdown from the validated JSON. Stage 3b receives ONLY the JSON
+   (not the source materials) — the "no prose-only facts" invariant
+   is enforced at the prompt level (Phase 4) and may be hardened with
+   a deterministic post-check in Phase 4.5 if needed.
+
+Two execution modes (within 3a):
+- single-pass when corpus fits context
+- two-pass when corpus exceeds context threshold (extraction is
+  cached on disk via `_processing/_extracts_extract/`, so retries
+  do not re-run pass 1).
 
 ### Failure Behavior
 
-- empty Claude result: fail stage
-- no output file written on failure
+- empty Claude result for 3a after all retry attempts: fail stage,
+  no artifact written, Stage 8a is **not** invoked (per Phase 4
+  T4/T12). The orchestrator exits with status 1.
+- schema validation fails on every retry: same as above.
+- blocking M1 finding persists after every retry: same as above.
+- Stage 3b returns empty markdown: fail stage, no artifact, no
+  Stage 8a.
+- M1 setup error (rule pack missing/malformed): fail stage.
 
 ## Stage 4
 
@@ -521,13 +574,19 @@ sense — it runs after each instrumented generation stage.
 
 Since Phase 3 the rule pack has **two actuators per rule**: a deterministic
 `forbidden_pattern` (M5-light regex preflight) and an `llm_check_prompt`
-(cleanroom LLM review). `run_consistency_review` runs the regex pass first,
-then the LLM pass (only if any rule has a non-empty `llm_check_prompt`),
-and merges the results — issues sharing the same `(rule_id, normalized_quote)`
-are deduplicated, with the regex entry winning on the verbatim quote and
-the LLM `suggested_fix` text merged in when the regex entry has none.
-Each issue carries a `source: regex|llm` tag surfaced in the Sanity-check
-Report.
+(cleanroom LLM review). Since Phase 4 a **third actuator source** flows in
+through the `precomputed_issues` parameter of `run_consistency_review`:
+issues produced by the M1 structural-JSON validator inside Stage 3
+(`stages_m1.validate_stage_3_entities`). `run_consistency_review` runs
+the regex pass first, then the LLM pass (only if any rule has a non-empty
+`llm_check_prompt`), then merges all three sources — regex + LLM +
+precomputed — into a single deduplicated list. Issues sharing the same
+`(rule_id, normalized_quote)` are collapsed using source precedence
+`m1_validator > regex > llm`: the higher-precedence entry contributes
+`severity`, `quote`, `issue`, and `source`; lower-precedence entries
+donate their `suggested_fix` and (as a fallback) their `issue` narrative
+when the primary's are empty. Each issue carries a `source:
+regex|llm|m1_validator` tag surfaced in the Sanity-check Report.
 
 ### Inputs
 
@@ -565,14 +624,27 @@ Stage 5 is wired-but-disabled and opt-in via `--review-stage-5`):
 4. Optional reviewer-error notice if Claude failed to respond.
 5. `## Issues` — H3 block per issue ordered by severity (high → low),
    each containing the rule_id, severity, `Source:` line (`regex` |
-   `llm`), narrative, blockquoted verbatim quote from the artifact, and
-   a `Suggested fix:` line.
+   `llm` | `m1_validator`), narrative, blockquoted quote, and a
+   `Suggested fix:` line.
 
-Each issue (in the underlying JSON cache) has:
-`rule_id`, `severity` (`high|medium|low`), `quote` (verbatim ≥ 10 chars
-substring of the artifact), `issue`, `suggested_fix`. Issues without a
-verbatim quote present in the artifact are dropped automatically as a
-cleanroom-mode anti-hallucination guard.
+Each issue (in the underlying JSON cache, for the LLM actuator) has:
+`rule_id`, `severity` (`high|medium|low`), `quote` (verbatim ≥ 10
+chars substring of the artifact), `issue`, `suggested_fix`. Issues
+with `source="llm"` whose quote is not a verbatim artifact substring
+are dropped automatically as a cleanroom-mode anti-hallucination
+guard. Issues with `source="regex"` carry verbatim
+`re.search().group(0)` matches by construction.
+
+**Phase 4 — m1_validator quotes.** Issues with `source="m1_validator"`
+arrive via the `precomputed_issues` parameter (Stage 3 only at present)
+and may carry a **synthetic JSON-space quote** rather than a markdown
+substring (e.g. `"shareholders[].share_pct sum = 105.00% (expected 100%
+±0.5)"`). These quotes describe a deterministic finding in the 3a JSON
+payload — not a literal phrase in the rendered markdown — and are
+**exempt** from the cleanroom verbatim-substring check. Stage 8b
+(Phase 5) auto-patch logic must therefore not assume an M1 quote is
+substring-locatable in the artifact; patch decisions for M1 findings
+follow a separate allowlist (proposal T14).
 
 ### Severity Policy
 

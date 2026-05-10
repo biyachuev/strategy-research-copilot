@@ -1,6 +1,6 @@
 # Consistency Guards — Proposal & Requirements
 
-**Дата:** 2026-05-10 (rev. 4 — добавлены уточнения после реализации Phase 3 поверх rev. 3; см. секции «Refinements» в конце документа)
+**Дата:** 2026-05-10 (rev. 5.2 — уточнения после реализации Phase 4 поверх rev. 4 + два раунда peer-AI review: T20/T22/T23/T24 переписаны, T25 добавлен (post_patch_status в отчёте), T24 поднят в Phase 4.1.5 как первое observability-изменение, m1_json_patch формализован как транзакция all-or-nothing. Phase 1-4 реализованы; Phase 4.1.5 / 4.5 / 4.6 / 5 / 6 — open.)
 **Контекст:** анализ артефакта `Runs/Точка Банк/Org Structure (Hypothesis) Точка Банк.md` выявил 8 классов внутренних нестыковок (двоение юр. лиц, сумма долей >100%, double-counting кругов, приписывание акционеру полномочий регулятора и пр.). Cессия Codex параллельно обнаружила тот же класс ошибки в Stage 6 (falsifier про отзыв лицензии «Т-Технологиями»). Текущий пайплайн содержит preflight self-check внутри `prompts/stage_6_strategy_generation.md` (это не отдельный LLM-критик, а silent-аудит внутри того же generation call — фактически реализация M3 в одной стадии), но ни структурного промежуточного представления, ни независимого ревью нет.
 
 Этот документ фиксирует два самосогласованных варианта реализации защитных мер и рекомендацию.
@@ -751,3 +751,358 @@ LLM-actor через `run_consistency_review`, см. ветку с коммит�
   Расширение whitelist на другие материнские холдинги (Сбер, ВТБ,
   Газпромбанк) — точечно и по факту, при первой реальной встрече
   такого кейса в Stage 6 артефакте.
+
+---
+
+## Refinements after Phase 4 implementation (rev. 5, 2026-05-10)
+
+После реализации Phase 4 (M1 валидатор для Stage 3 + 3a/3b split +
+`precomputed_issues` bridge) и двух раундов peer-AI ревью часть
+конкретики Phase 4.5 / 5 / 6 стала точечно опираться на код, а не на
+планы. Этот блок не отменяет rev. 3/4 уточнения; он надстраивается над
+ними. Ниже — только то, что меняет план следующих фаз.
+
+**Central invariants for Phase 5 (post peer-AI review of rev. 5):**
+
+1. **Markdown auto-patch НЕ закрывает M1-проблему**, если исходная
+   structured JSON inconsistency осталась. Patcher должен явно
+   различать **JSON-level patch** (меняет 3a payload → rerun M1 →
+   rerender 3b) и **markdown-only patch** (только текст артефакта
+   → rerun Stage 8a, M1 не пересчитывается).
+2. **`m1_json_patch` — транзакция all-or-nothing.** Snapshot
+   `(artifact, payload, report, banner)` перед patch → выполнить
+   цепочку schema/M1/rerender/citation/markdown/Stage-8a → откат
+   к snapshot на любом fail. Не оставляем артефакты в полу-патченном
+   состоянии.
+3. **Issue post-patch status — явное поле** в Sanity-check Report
+   (T25). Каждый finding после Stage 8b имеет один из:
+   `resolved | markdown_annotated | patch_rejected | skipped | None`.
+   Без этого `markdown_annotated` finding неотличим от не-патченного.
+
+T20-T25 ниже формализуют эти три инварианта.
+
+Ключевые опоры в коде, появившиеся к концу Phase 4:
+
+- **`stages_m1.py`** — модуль с `SchemaValidationResult`,
+  `M1ValidationFinding`, `M1ValidationOutcome`, `parse_and_validate_schema`,
+  `validate_stage_3_entities`, `m1_findings_to_issues`,
+  `render_blocking_feedback`. Все три M1 проверки (ENTITY_001 alias-set,
+  NUMERIC_001 sum ±0.5pp + disclaimer logic, METHODOLOGY_001
+  unit_name+entity double-count) реализованы и покрыты тестами.
+- **Schema 3a JSON** — `entities[]` как canonical registry (globally
+  unique `entity_id`), таблицы (shareholders/executives/circles/
+  appointments/external_speakers) ссылаются через `entity_id_ref`.
+  Обязательные поля: row-level `is_partial: bool` в shareholders[],
+  `unit_name: str` в circles[] (semantic id оргединицы),
+  `evidence_quote ≥ 10 chars`, `source_file`. Metadata:
+  `as_of_date | null`, `data_completeness: full|partial|sparse`,
+  `notes: str` (содержательность валидируется — `-`/`n/a`/`—`/`...`
+  и т.п. не считаются disclaimer).
+- **`run_consistency_review(precomputed_issues=...)`** —
+  типизированный канал для детерминированных pre-stage актуаторов.
+  Skip-условие учитывает непустой `precomputed_issues` (T9).
+- **Dedup precedence** — `_SOURCE_PRECEDENCE = {m1_validator: 0,
+  regex: 1, llm: 2}`. Primary entry на коллизии — наиболее
+  достоверный источник; `suggested_fix` от secondary мерджится,
+  если primary пустой.
+- **MAX_STAGE_3A_RETRIES = 2** в `stages.py`. Schema failure и
+  blocking M1 finding одинаково триггерят retry-loop. Cached
+  extracts (`_processing/_extracts_extract/`) переживают retry.
+- **Stage 3 контракт** — теперь возвращает `(Path,
+  M1ValidationOutcome) | None`. Orchestrator backward-совместим с
+  legacy Path-return (test mocks).
+
+### Phase 4.5 — deterministic "no prose-only facts" check
+
+T2 из rev. 3 был частично закрыт промптом 3b (правило "footnote each
+factual row from a row's `source_file`" + "never invent footnotes for
+rows that do not exist in the JSON"). Phase 4 ограничился промпт-уровнем;
+deterministic постпроверка отложена.
+
+- **T18. Решение Phase 4.5 — после первых 2-3 prod-прогонов.** Если
+  3b модель устойчиво держит контракт (no prose-only entities, no
+  fabricated footnotes), Phase 4.5 отменяется. Если drift замечен —
+  реализация:
+  - парсер markdown извлекает: именованные сущности (по
+    `entities[].legal_name` + `aliases[]`), все `\d+%` числа в
+    таблицах, footnote-имена файлов;
+  - каждый элемент сверяется со списками из 3a JSON;
+  - mismatch — retry 3b с указанием, какие элементы не подкреплены
+    JSON (один retry, не два — 3a уже прошёл валидацию, дешевле
+    починить 3b чем повторно гонять 3a).
+- **T19. Phase 4.5 живёт в `stages.py` рядом с stage_3_org_structure,
+  не в `stages_review.py`.** Это generation guard (по rev. 3 T2), не
+  cleanroom review. `validate_render_against_json(markdown, json)`
+  возвращает `ValidationResult` (аналог `SchemaValidationResult`);
+  caller интерпретирует как retry signal.
+
+### Phase 4.1.5 — 3a payload persistence (next concrete change after Phase 4)
+
+- **T24. Persist 3a JSON payload — это первое маленькое изменение
+  после Phase 4, до Phase 5.** В rev. 5 я ставил это как «Phase 5
+  prep»; peer review (двух раундов) справедливо указал, что это
+  observability для Phase 4, а не подготовка к patcher-у. Сделать
+  как ближайший минорный фикс — даст материал для калибровки M1
+  до auto-patch.
+
+  Phase 4.1.5 = один-два дня работы, скоуп ограничен persistence +
+  тестами. Не блокирует Phase 4.5 / 4.6 / 5.
+
+  Состав:
+  - `_processing/stage_3_payload.json` — последний schema-valid
+    payload (тот, по которому рендерилось 3b). Перезаписывается на
+    каждом успешном Stage 3. Гарантия: содержимое этого файла
+    соответствует артефакту `Org Structure (Hypothesis) {company}.md`.
+  - `_processing/stage_3_failed_attempts/{n}.json` или `{n}.txt` —
+    payloads ВСЕХ промежуточных retry-попыток, если loop исчерпался
+    без артефакта (T4/T12). Schema-violating ответы записываются как
+    `.txt` (raw text от модели), schema-valid но domain-rule-failing
+    payloads — как `.json` с приложенным sidecar
+    `{n}.findings.json` (snapshot M1 findings). Без этого отладка
+    retry-exhaustion невозможна.
+  - `_processing/stage_3_failed_attempts/` чистится в начале нового
+    успешного Stage 3 run (чтобы failed attempts из прошлой попытки
+    не путали оператора, разбирающего текущий fail).
+  - Все записи — внутренний кэш, не артефакт. `--clean` стирает их
+    вместе с `_processing/`.
+
+  Это **снимает T32**: T32 (recovery cache) поглощается T24 —
+  один lifecycle вопрос, не два.
+
+### Phase 4.5 — deterministic "no prose-only facts" check
+
+T2 из rev. 3 был частично закрыт промптом 3b (правило "footnote each
+factual row from a row's `source_file`" + "never invent footnotes for
+rows that do not exist in the JSON"). Phase 4 ограничился промпт-уровнем;
+deterministic постпроверка отложена.
+
+- **T18. Решение Phase 4.5 — после первых 2-3 prod-прогонов.** Если
+  3b модель устойчиво держит контракт (no prose-only entities, no
+  fabricated footnotes), Phase 4.5 отменяется. Если drift замечен —
+  реализация:
+  - парсер markdown извлекает: именованные сущности (по
+    `entities[].legal_name` + `aliases[]`), все `\d+%` числа в
+    таблицах, footnote-имена файлов;
+  - каждый элемент сверяется со списками из 3a JSON;
+  - mismatch — retry 3b с указанием, какие элементы не подкреплены
+    JSON (один retry, не два — 3a уже прошёл валидацию, дешевле
+    починить 3b чем повторно гонять 3a).
+- **T19. Phase 4.5 живёт в `stages.py` рядом с stage_3_org_structure,
+  не в `stages_review.py`.** Это generation guard (по rev. 3 T2), не
+  cleanroom review. `validate_render_against_json(markdown, json)`
+  возвращает `ValidationResult` (аналог `SchemaValidationResult`);
+  caller интерпретирует как retry signal.
+
+### Phase 5 — Stage 8b (auto-patch) — переработанный план
+
+Уточнения rev. 3/4 (T13-T15) остаются в силе. После peer review T20-T23
+переписаны: routing table вместо «четырёх веток», разделение
+JSON-level / markdown-only patches, более консервативная M1 политика.
+
+- **T20. M1-issue patch policy — резко ограничен.** Исходный rev. 5
+  T20 предлагал «drop duplicate ENTITY row» автоматически — peer
+  review справедливо отверг это: удаление row из `entities[]`
+  registry требует переназначения ВСЕХ `entity_id_ref` в shareholders/
+  executives/circles/appointments/external_speakers. Без provenance
+  tracking это уже не «safe patch». Текущая политика Phase 5:
+
+  - **ENTITY_001 (M1):**
+    - JSON-level patch разрешён ТОЛЬКО когда duplicate entity
+      полностью **unreferenced** в payload (ни одной строки в
+      других массивах с `entity_id_ref == <duplicate_id>`). В этом
+      редком случае — удалить unreferenced row, rerun M1 на
+      patched payload, rerender 3b.
+    - Все остальные случаи — **report-only**. Issue остаётся в
+      Sanity-check Report, banner присутствует, ручная правка
+      пользователя.
+  - **NUMERIC_001 (M1):**
+    - Markdown-only patch: добавить inline note рядом с shareholder
+      таблицей «⚠️ сумма долей = {actual}%, требует ручной проверки»;
+      и/или удалить вводящую в заблуждение строку `**Итого: NN%**`.
+      **НЕ** менять `share_pct` (patcher не знает, какая строка
+      ошибочна).
+    - Этот patch НЕ устраняет M1 finding (JSON остался прежним).
+      Finding ОСТАЁТСЯ в обновлённом Sanity-check Report с явным
+      статусом `markdown_annotated` (см. T25). Banner показывается до
+      тех пор, пока пользователь не починит JSON и не перепрогонит
+      Stage 3.
+  - **METHODOLOGY_001 unit_name branch (M1):**
+    - JSON-level patch разрешён ТОЛЬКО когда дубликат unit row с
+      `category="unnamed_leader"` полностью пуст (`named_leaders ==
+      []` AND `unnamed_members == []`) — это явный «забытый
+      дубликат». Удалить эту row, rerun M1 на patched payload,
+      rerender 3b.
+    - Иначе — report-only.
+  - **METHODOLOGY_001 entity branch (M1):**
+    - НЕ патчить (rev. 5 T20 уже так). Дубликат entity между
+      named_leaders / unnamed_members — реальный конфликт
+      источников, patcher не должен выбирать арбитра.
+
+- **T21. Source-routing table для Phase 5 patcher.** Формализуем
+  четыре route, каждый имеет explicit входы / allowed rules /
+  verification / skip conditions:
+
+  | Route | Trigger | Modifies | Allowed rules | Verification | Skip if |
+  |---|---|---|---|---|---|
+  | `m1_json_patch` | `source="m1_validator"` + finding eligible per T20 JSON policy | 3a JSON payload + rerender 3b | ENTITY_001 (unref only), METHODOLOGY_001 (empty dup only) | rerun `validate_stage_3_entities`, rerun citation/markdown validation on rendered 3b | finding not eligible, OR `--review-only` |
+  | `m1_markdown_note` | `source="m1_validator"` + NUMERIC_001 | markdown artifact only | NUMERIC_001 | rerun `lint_artifact_with_patterns` + Stage 8a re-review | finding not NUMERIC_001 |
+  | `regex_markdown_patch` | `source="regex"` + non-empty `suggested_fix` (merged from LLM) | markdown artifact only | any LLM-active rule with regex preflight | rerun regex + Stage 8a re-review | `suggested_fix` пустой (T13: regex-only skip) |
+  | `llm_suggested_patch` | `source="llm"` + non-empty `suggested_fix` | markdown artifact only | any LLM-active rule | rerun Stage 8a re-review | `suggested_fix` пустой |
+
+  Routing table — это первичный контракт Phase 5, не свалка веток.
+  Любой новый rule_id Phase 5+ должен явно попасть ровно в один
+  route или быть `report-only`.
+
+- **T22. Post-patch re-validation — разделено по типу патча; m1_json_patch
+  транзакционен (all-or-nothing).** Из peer review (двух раундов):
+  markdown patch не закрывает M1-проблему, если JSON inconsistency
+  осталась; m1_json_patch должен быть строго atomic.
+
+  - **`m1_json_patch` — транзакция all-or-nothing.** Перед началом —
+    snapshot `(artifact_md, payload_json, sanity_report_md,
+    banner_state)` в `_processing/stage_8b_snapshots/{patch_id}/`.
+    Цепочка:
+    1. apply patch к 3a JSON payload (in-memory copy);
+    2. rerun `parse_and_validate_schema` на patched payload — должен
+       пройти (если patcher сломал schema — это bug в patch
+       allowlist, не recoverable);
+    3. rerun `validate_stage_3_entities` на patched payload —
+       targeted finding должен исчезнуть, новые blocking findings
+       НЕ должны появиться;
+    4. rerender 3b → markdown — должен вернуть непустой результат;
+    5. citation validation + markdown validation на новом markdown;
+    6. Stage 8a re-review с `precomputed_issues = new M1 outcome`.
+
+    Если **любой** шаг 2-6 fails → откат: восстановить snapshot
+    целиком (artifact + sanity report + banner). В `Patch Diff.md`
+    фиксируется `patch rejected: <step> failed (<reason>)`,
+    исходный issue остаётся в отчёте без правки.
+
+    Snapshots чистятся через сутки или при `--clean`; всегда
+    держится последние 5 на стадию для post-mortem.
+
+  - **После `m1_markdown_note`:** JSON не менялся → M1 НЕ
+    пересчитывается; исходный finding ОСТАЁТСЯ в отчёте со
+    статусом `markdown_annotated` (см. T25). Citation + markdown
+    validation на patched markdown → Stage 8a re-review с тем же
+    `precomputed_issues`. Откат тоже сделать транзакционным
+    (snapshot + restore on validation fail), но цепочка короче.
+
+  - **После `regex_markdown_patch` / `llm_suggested_patch`:**
+    JSON не менялся, M1 не пересчитывается (если он есть для
+    стадии). Стандартная Phase 2 post-patch цепочка: citation +
+    markdown validation + Stage 8a re-review. Транзакционность
+    та же (snapshot + restore on validation fail).
+
+  Banner отражает текущее состояние Sanity-check Report. Если в
+  отчёте остался M1 finding (например, NUMERIC_001 после
+  markdown-only annotate), banner показывается, status =
+  `completed_with_warnings`. Это by design: пользователь должен
+  знать, что JSON-уровень не починен.
+
+- **T23. Удалить из rev. 5.** «Четыре ветки patcher» заменены
+  routing table в T21. Branch-определение через source + rule_id,
+  а не через ad-hoc condition tree.
+
+- **T25. Issue post-patch status — явное поле в отчёте.** Sanity-check
+  Report должен явно показывать, что произошло с finding после
+  Stage 8b. Новое поле `ConsistencyIssue.post_patch_status` (default
+  `None` для read-only прогонов):
+
+  | Status | Когда устанавливается | Render в отчёте |
+  |---|---|---|
+  | `None` (default) | Stage 8b не запускался ИЛИ issue не было покрыто patch policy | стандартный H3 issue блок |
+  | `resolved` | `m1_json_patch` успешно применён + finding исчез на re-run | H3 issue блок с пометкой `**Status:** ✅ resolved (Stage 8b)`; перенесено в секцию `## Resolved by patch` в конце отчёта |
+  | `markdown_annotated` | `m1_markdown_note` применён; JSON не менялся | H3 issue блок с пометкой `**Status:** ⚠️ markdown_annotated — JSON-level issue persists; manual fix required`; остаётся в основной секции `## Issues` |
+  | `patch_rejected` | Любой route попытался patch, но post-validation отвергла | H3 issue блок с пометкой `**Status:** ❌ patch_rejected (<reason>)`; остаётся в `## Issues` |
+  | `skipped` | Issue eligible per route, но `--review-only` режим | пометка `**Status:** ⏸ patch available but skipped (--review-only)` |
+
+  Это закрывает «не выглядеть как нерешённая ошибка без контекста» —
+  оператор сразу видит, в каком состоянии findings после Stage 8b.
+  Без этого markdown_annotated finding неотличим от не-патченного, и
+  пользователь не понимает, что JSON остался плохим.
+
+  Реализация: добавить optional поле в `ConsistencyIssue` (default
+  `None`, source/cache совместимость не ломается); расширить
+  `render_sanity_report` строкой `**Status:**` под `**Source:**`,
+  только если статус не `None`. Status НЕ участвует в severity policy
+  или banner — banner определяется наличием high-severity findings,
+  как раньше. SEVERITY_POLICY_VERSION НЕ бампим.
+
+  **Backward compatibility (acceptance Phase 5):**
+  - `ConsistencyIssue.post_patch_status` — `Optional[str] = None`,
+    как `source` в Phase 3. Старые cached payloads
+    (`_processing/stage_8a_cache/*.json` от Phase 2-4) без этого
+    поля грузятся без миграции.
+  - Тест: `render_sanity_report` корректно строит отчёт для issue
+    с `post_patch_status=None` (рендерится без `**Status:**` строки).
+  - Тест: cache hit с Phase 2-4 payload не падает при coerce в
+    `ConsistencyIssue` (поле просто отсутствует в JSON).
+
+### Phase 4.6 — M1 для Stage 5 (НЕ блокирует Phase 5)
+
+Peer review: Phase 4.6 — это отдельная архитектурная работа уровня
+Phase 4, а не «хвостик» Phase 5. Stage 8b/Phase 5 НЕ должен ждать
+M1 для Stage 5 — Phase 5 работает на тех findings, которые есть
+(regex + LLM на Stage 6, regex + LLM + M1 на Stage 3, только LLM
+выключен на Stage 5 в baseline). Phase 4.6 и Phase 5 могут идти
+параллельно или в любом порядке после Phase 4.
+
+В rev. 3 расширение M1 на Stage 5 значилось как «после калибровки
+Phase 4». После реализации Phase 4 паттерн стабилизировался; что
+переносится в Stage 5:
+
+- **T25. Архитектурный паттерн остаётся:** `5a (LLM → JSON) →
+  parse_and_validate_schema → validate_stage_5_facts → retry × N →
+  5b (LLM → markdown)`. MAX_STAGE_5A_RETRIES = 2 по аналогии.
+  Stage 5 возвращает `(Path, M1ValidationOutcome)` — orchestrator
+  передаёт `precomputed_issues` в Stage 8a unchanged.
+- **T26. Stage 5 schema отличается** — фокус на `facts[]`/`figures[]`,
+  не на `entities[]`. Но invariants переносятся:
+  - globally-unique IDs (`fact_id`, `figure_id`);
+  - `evidence_quote ≥ 10 chars` + `source_file` per row;
+  - `data_completeness` + `notes` на metadata уровне;
+  - row-level `is_inferred: bool` (аналог `is_partial`) для меток
+    [INFERRED]/косвенных выводов.
+- **T27. Domain checks для Stage 5** — другие, чем для Stage 3:
+  - NUMERIC: единицы измерения консистентны (млрд руб / млн руб
+    не смешаны в одной таблице);
+  - METHODOLOGY: разные базы сравнения (по чистой прибыли vs по
+    выручке) явно маркированы;
+  - CITATION: footnote-target существует в materials (детерминированно
+    через `validate_citation_artifact` — уже есть в коде).
+- **T28. Решение запускать Phase 4.6 — после 2-3 prod-прогонов
+  Phase 4.** Если M1 на Stage 3 даёт мало false-positive и
+  retry-loop сходится за ≤ 2 попытки, Phase 4.6 запускается. Если
+  калибровка показывает проблемы (например, ENTITY_001 retry часто
+  исчерпывается из-за упорства модели в alias-overlap) — сначала
+  чинить Phase 4, потом расширять.
+
+### Phase 6 — Stage 8c — без изменений после Phase 4
+
+- **T29. Phase 4 не повлияла на список `requires_source_check: true`.**
+  NUMERIC_001 (stage_3) не был в списке; ENTITY_001 (stage_3) и
+  CITATION_001 (stage_3) остаются в списке без изменений. Phase 6
+  T17 (filter by `(severity, requires_source_check)`, не по `source`)
+  остаётся валидным — m1_validator findings с `requires_source_check`
+  тоже кандидаты Phase 6.
+- **T30. ENTITY_001 в Phase 6 — двухслойная проверка.** M1
+  детерминированно ловит alias-set / legal_name дубликаты внутри
+  3a JSON. Phase 6 evidence spot-check — для случаев, когда 3a
+  «честно» решил, что два юрлица разные, но ЕГРЮЛ/SEC выписка
+  показывает обратное (т.е. М1 false negative из-за неполного alias
+  списка). Это complementary, не дублирующий слой; в Phase 6 input
+  снэппеты строятся из `evidence_quote` + `source_file` shareholder
+  rows.
+
+### Operational notes
+
+- **T31. Удаление legacy `prompts/stage_3_org_structure.md`** —
+  cleanup после 1-2 успешных prod-прогонов Phase 4. Rollback path
+  обеспечен git history (commit Phase 4 содержит файл целиком),
+  отдельная документация старого промпта не нужна. До удаления —
+  добавить в начало файла комментарий `<!-- DEPRECATED in Phase 4 —
+  see stage_3a_org_structure_json.md and stage_3b_org_structure_render.md
+  --> ` чтобы случайный читатель не считал его актуальным контрактом.
+- **T32. Удалён — поглощён T24** (см. выше). 3a payload persistence
+  и debug cache — единый lifecycle вопрос, не два независимых пункта.

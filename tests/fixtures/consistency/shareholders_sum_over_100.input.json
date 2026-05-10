@@ -1,0 +1,55 @@
+{
+  "_comment": "Phase 4 / M1 input fixture matching shareholders_sum_over_100.md. Sum 60+35+10 = 105% with full data_completeness, no is_partial, empty notes — must trigger NUMERIC_001 blocking high.",
+  "entities": [
+    {
+      "entity_id": "catalytic_people",
+      "legal_name": "Catalytic People",
+      "aliases": [],
+      "entity_type": "legal_entity"
+    },
+    {
+      "entity_id": "invest_finance_llc",
+      "legal_name": "Invest Finance LLC",
+      "aliases": [],
+      "entity_type": "legal_entity"
+    },
+    {
+      "entity_id": "management_option_pool",
+      "legal_name": "Менеджмент (опционная программа)",
+      "aliases": [],
+      "entity_type": "legal_entity"
+    }
+  ],
+  "shareholders": [
+    {
+      "entity_id_ref": "catalytic_people",
+      "share_pct": 60.0,
+      "is_partial": false,
+      "evidence_quote": "Catalytic People — 60% [^1]",
+      "source_file": "точка_егрюл_2024.md"
+    },
+    {
+      "entity_id_ref": "invest_finance_llc",
+      "share_pct": 35.0,
+      "is_partial": false,
+      "evidence_quote": "Invest Finance LLC — 35% [^2]",
+      "source_file": "точка_годовой_отчёт_2023.md"
+    },
+    {
+      "entity_id_ref": "management_option_pool",
+      "share_pct": 10.0,
+      "is_partial": false,
+      "evidence_quote": "Менеджмент (опционная программа) — 10% [^3]",
+      "source_file": "точка_пресс_релиз_2024-03.md"
+    }
+  ],
+  "executives": [],
+  "circles": [],
+  "appointments": [],
+  "external_speakers": [],
+  "metadata": {
+    "as_of_date": null,
+    "data_completeness": "full",
+    "notes": ""
+  }
+}

@@ -1,8 +1,12 @@
 # Rule pack для Stage 3 — Org Structure (Hypothesis).
 # См. rule_packs/_meta.yaml для описания схемы и таксономии.
 # Phase 1: каркас. forbidden_pattern / llm_check_prompt — минимальные.
+# Phase 4 (T3): NUMERIC_001.llm_check_prompt очищен — M1 валидатор
+# теперь закрывает sum-of-shares детерминированно через
+# precomputed_issues; Stage 8a не должен репортить тот же класс
+# повторно (шум).
 
-version: 2
+version: 3
 stage: stage_3
 description: |
   Каркас правил консистентности для Stage 3 (org structure). Покрывает
@@ -97,16 +101,15 @@ rules:
       расхождения.
     rationale: |
       Нарушение базовой числовой консистентности. См. §3.2 глоссария.
+      Phase 4 (T3): закрывается M1-валидатором детерминированно по
+      shareholders[].share_pct в 3a JSON; Stage 8a более не репортит.
     requires_source_check: false
     forbidden_pattern: ""
-    llm_check_prompt: |
-      Найди таблицы или списки долей акционеров (или владения / голосов).
-      Сложи указанные проценты. Если сумма не равна 100% (допустимая
-      погрешность ±0.5% за счёт округления) и в окружающем тексте отсутствует
-      явная оговорка о причине расхождения (разные даты, прямое vs
-      косвенное владение, разные классы акций) — фиксируй нарушение. Quote
-      должен содержать строку с итоговой суммой или достаточный фрагмент
-      таблицы, по которому виден сбой.
+    # llm_check_prompt намеренно пуст — Phase 4 M1 валидатор закрывает
+    # NUMERIC_001 на уровне JSON-payload через precomputed_issues. Не
+    # возвращать LLM-проверку без удаления M1 кода — иначе будет двойной
+    # репорт.
+    llm_check_prompt: ""
 
   - id: NUMERIC_002
     severity: medium

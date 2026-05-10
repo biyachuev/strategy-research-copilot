@@ -1,0 +1,47 @@
+{
+  "_comment": "Phase 4 / M1 input fixture matching entity_catalytic_invest_finance.md. Catalytic People and Invest Finance LLC share an alias — must trigger ENTITY_001 blocking high via alias-set intersection.",
+  "entities": [
+    {
+      "entity_id": "catalytic_people",
+      "legal_name": "Catalytic People",
+      "aliases": ["Catalytic People LLC", "Catalytic Group"],
+      "entity_type": "legal_entity"
+    },
+    {
+      "entity_id": "invest_finance_llc",
+      "legal_name": "Invest Finance LLC",
+      "aliases": ["Catalytic Group"],
+      "entity_type": "legal_entity"
+    },
+    {
+      "entity_id": "tech_holding",
+      "legal_name": "Т-Технологии",
+      "aliases": [],
+      "entity_type": "legal_entity"
+    },
+    {
+      "entity_id": "management",
+      "legal_name": "Менеджмент",
+      "aliases": [],
+      "entity_type": "legal_entity"
+    }
+  ],
+  "shareholders": [
+    {
+      "entity_id_ref": "tech_holding",
+      "share_pct": 100.0,
+      "is_partial": false,
+      "evidence_quote": "Т-Технологии — 100% Catalytic People",
+      "source_file": "точка_егрюл_2024.md"
+    }
+  ],
+  "executives": [],
+  "circles": [],
+  "appointments": [],
+  "external_speakers": [],
+  "metadata": {
+    "as_of_date": null,
+    "data_completeness": "full",
+    "notes": ""
+  }
+}

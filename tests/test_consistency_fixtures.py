@@ -267,7 +267,10 @@ def _issues_for_mock(expected: dict) -> list[dict]:
 
 REVIEW_FIXTURE_CASES: list[tuple[str, str]] = [
     ("authority_license_revocation", "stage_6"),
-    ("shareholders_sum_over_100", "stage_3"),
+    # Phase 4 / T3: NUMERIC_001 is no longer LLM-active on stage_3 — M1
+    # validator closes it deterministically via precomputed_issues. The
+    # shareholders_sum_over_100 fixture is covered by the M1 test suite
+    # (see Phase 4.1 tests), not by Stage 8a parametrisation.
     ("entity_catalytic_invest_finance", "stage_3"),
     ("unknown_with_specifics", "stage_3"),
     ("circles_double_count", "stage_3"),
@@ -336,6 +339,10 @@ def test_review_artifact_returns_expected_issues(
 def test_review_artifact_drops_hallucinated_quotes(tmp_path: Path) -> None:
     """Issues whose quote is not a verbatim substring of the artifact must be
     discarded — primary cleanroom anti-hallucination guard.
+
+    Phase 4 / T3: NUMERIC_001 is no longer LLM-active on stage_3 (M1
+    closes it deterministically), so this test uses ENTITY_001 — still
+    LLM-active in the stage_3 pack — to drive the cleanroom reviewer.
     """
 
     artifact_path = tmp_path / "fragment.md"
@@ -347,7 +354,7 @@ def test_review_artifact_drops_hallucinated_quotes(tmp_path: Path) -> None:
     fake_issues = [
         # Real verbatim quote — must be kept.
         {
-            "rule_id": "NUMERIC_001",
+            "rule_id": "ENTITY_001",
             "severity": "high",
             "quote": "**Итого** | **105%** |",
             "issue": "real",
@@ -355,7 +362,7 @@ def test_review_artifact_drops_hallucinated_quotes(tmp_path: Path) -> None:
         },
         # Hallucinated quote — must be dropped.
         {
-            "rule_id": "NUMERIC_001",
+            "rule_id": "ENTITY_001",
             "severity": "high",
             "quote": "Совершенно несуществующая цитата ровно 30 символов",
             "issue": "ghost",
@@ -1612,3 +1619,920 @@ def test_pattern_active_rules_filter() -> None:
     }
     active = stages_review._pattern_active_rules(pack)
     assert {r["id"] for r in active} == {"AUTHORITY_001"}
+
+
+# ── Phase 4 — M1 structural JSON validator (stage_3) ─────────────────────────
+
+import stages_m1  # noqa: E402
+
+
+def _load_input_fixture(case: str) -> dict:
+    path = FIXTURES_DIR / f"{case}.input.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _stage_3_rule_pack() -> dict:
+    pack, _ = stages_review.load_rule_pack("stage_3", RULE_PACKS_DIR)
+    return pack
+
+
+# ── 4.1.A — issue_source extension ──────────────────────────────────────────
+
+
+def test_m1_validator_source_constant_registered() -> None:
+    """ISSUE_SOURCE_M1_VALIDATOR is part of the allowed set, and the default
+    ConsistencyIssue source stays ``llm`` so Phase 2 cached payloads remain
+    valid (no severity-policy-version bump per T6).
+    """
+
+    assert stages_review.ISSUE_SOURCE_M1_VALIDATOR == "m1_validator"
+    assert (
+        stages_review.ISSUE_SOURCE_M1_VALIDATOR
+        in stages_review.ALLOWED_ISSUE_SOURCES
+    )
+    issue = stages_review.ConsistencyIssue(
+        rule_id="ENTITY_001",
+        rule_family="ENTITY",
+        severity="high",
+        quote="x" * 12,
+        issue="y",
+        suggested_fix="z",
+    )
+    assert issue.source == stages_review.ISSUE_SOURCE_LLM
+
+
+# ── 4.1.B — parse_and_validate_schema ───────────────────────────────────────
+
+
+def test_parse_schema_ok_for_minimal_valid_payload() -> None:
+    payload = {
+        "entities": [],
+        "shareholders": [],
+        "executives": [],
+        "circles": [],
+        "appointments": [],
+        "external_speakers": [],
+        "metadata": {
+            "as_of_date": None,
+            "data_completeness": "full",
+            "notes": "",
+        },
+    }
+    res = stages_m1.parse_and_validate_schema(payload)
+    assert res.ok is True
+    assert res.errors == []
+    assert res.feedback == ""
+
+
+def test_parse_schema_ok_for_all_three_input_fixtures() -> None:
+    for case in (
+        "shareholders_sum_over_100",
+        "entity_catalytic_invest_finance",
+        "circles_double_count",
+    ):
+        payload = _load_input_fixture(case)
+        res = stages_m1.parse_and_validate_schema(payload)
+        assert res.ok, f"{case} schema errors: {res.errors}"
+
+
+def test_parse_schema_missing_top_level_key() -> None:
+    payload = {
+        "entities": [],
+        "shareholders": [],
+        # missing "executives", "circles", etc.
+        "metadata": {
+            "as_of_date": None,
+            "data_completeness": "full",
+            "notes": "",
+        },
+    }
+    res = stages_m1.parse_and_validate_schema(payload)
+    assert res.ok is False
+    assert any("missing required key" in e for e in res.errors)
+    # Feedback is suitable for embedding into the retry prompt.
+    assert "schema" in res.feedback.lower()
+
+
+def test_parse_schema_rejects_unknown_entity_type() -> None:
+    payload = _load_input_fixture("shareholders_sum_over_100")
+    payload["entities"][0]["entity_type"] = "alien"
+    res = stages_m1.parse_and_validate_schema(payload)
+    assert res.ok is False
+    assert any("entity_type" in e for e in res.errors)
+
+
+def test_parse_schema_rejects_duplicate_entity_id() -> None:
+    payload = _load_input_fixture("shareholders_sum_over_100")
+    payload["entities"].append(dict(payload["entities"][0]))  # same entity_id
+    res = stages_m1.parse_and_validate_schema(payload)
+    assert res.ok is False
+    assert any("duplicate id" in e for e in res.errors)
+
+
+def test_parse_schema_rejects_dangling_entity_id_ref() -> None:
+    payload = _load_input_fixture("shareholders_sum_over_100")
+    payload["shareholders"][0]["entity_id_ref"] = "no_such_entity"
+    res = stages_m1.parse_and_validate_schema(payload)
+    assert res.ok is False
+    assert any("entity_id_ref" in e for e in res.errors)
+
+
+def test_parse_schema_rejects_short_evidence_quote() -> None:
+    payload = _load_input_fixture("shareholders_sum_over_100")
+    payload["shareholders"][0]["evidence_quote"] = "short"
+    res = stages_m1.parse_and_validate_schema(payload)
+    assert res.ok is False
+    assert any("evidence_quote" in e for e in res.errors)
+
+
+def test_parse_schema_rejects_payload_that_is_not_an_object() -> None:
+    res = stages_m1.parse_and_validate_schema(["not", "an", "object"])
+    assert res.ok is False
+    assert any("expected object" in e for e in res.errors)
+
+
+# ── 4.1.C — validate_stage_3_entities — domain rules ────────────────────────
+
+
+def test_validate_entities_finds_alias_duplicate() -> None:
+    payload = _load_input_fixture("entity_catalytic_invest_finance")
+    outcome = stages_m1.validate_stage_3_entities(
+        payload, rule_pack=_stage_3_rule_pack()
+    )
+    rule_ids = {f.rule_id for f in outcome.findings}
+    assert "ENTITY_001" in rule_ids
+    # Alias-based duplicate is blocking high.
+    ent_findings = [f for f in outcome.findings if f.rule_id == "ENTITY_001"]
+    assert any(f.blocking for f in ent_findings)
+    assert all(f.severity == "high" for f in ent_findings)
+
+
+def test_validate_entities_finds_legal_name_duplicate() -> None:
+    payload = {
+        "entities": [
+            {
+                "entity_id": "x1",
+                "legal_name": "Catalytic People",
+                "aliases": [],
+                "entity_type": "legal_entity",
+            },
+            {
+                "entity_id": "x2",
+                "legal_name": "  catalytic   people ",  # whitespace + case
+                "aliases": [],
+                "entity_type": "legal_entity",
+            },
+        ],
+        "shareholders": [],
+        "executives": [],
+        "circles": [],
+        "appointments": [],
+        "external_speakers": [],
+        "metadata": {
+            "as_of_date": None,
+            "data_completeness": "full",
+            "notes": "",
+        },
+    }
+    outcome = stages_m1.validate_stage_3_entities(
+        payload, rule_pack=_stage_3_rule_pack()
+    )
+    assert any(f.rule_id == "ENTITY_001" and f.blocking for f in outcome.findings)
+
+
+def test_validate_numeric_sum_over_100_blocking_high() -> None:
+    payload = _load_input_fixture("shareholders_sum_over_100")
+    outcome = stages_m1.validate_stage_3_entities(
+        payload, rule_pack=_stage_3_rule_pack()
+    )
+    numeric = [f for f in outcome.findings if f.rule_id == "NUMERIC_001"]
+    assert len(numeric) == 1
+    assert numeric[0].blocking is True
+    assert numeric[0].severity == "high"
+    # The narrative must surface the actual sum (105).
+    assert "105" in numeric[0].issue
+
+
+def test_validate_numeric_sum_within_tolerance_no_finding() -> None:
+    payload = _load_input_fixture("shareholders_sum_over_100")
+    # Adjust to a legitimate 60 + 35 + 5 = 100% table.
+    payload["shareholders"][2]["share_pct"] = 5.0
+    outcome = stages_m1.validate_stage_3_entities(
+        payload, rule_pack=_stage_3_rule_pack()
+    )
+    assert not [f for f in outcome.findings if f.rule_id == "NUMERIC_001"]
+
+
+def test_validate_numeric_sum_partial_data_non_blocking_medium() -> None:
+    """With ``data_completeness='partial'`` (or a row flagged is_partial,
+    or meaningful notes), the sum mismatch must downgrade to medium and
+    NOT block 3b rendering.
+    """
+
+    payload = _load_input_fixture("shareholders_sum_over_100")
+    payload["metadata"]["data_completeness"] = "partial"
+    outcome = stages_m1.validate_stage_3_entities(
+        payload, rule_pack=_stage_3_rule_pack()
+    )
+    numeric = [f for f in outcome.findings if f.rule_id == "NUMERIC_001"]
+    assert len(numeric) == 1
+    assert numeric[0].blocking is False
+    assert numeric[0].severity == "medium"
+
+
+def test_validate_numeric_sum_meaningful_notes_downgrade() -> None:
+    payload = _load_input_fixture("shareholders_sum_over_100")
+    payload["metadata"]["notes"] = (
+        "Долю менеджмента указали по верхней оценке опционной программы; "
+        "точное число будет раскрыто в годовом отчёте."
+    )
+    outcome = stages_m1.validate_stage_3_entities(
+        payload, rule_pack=_stage_3_rule_pack()
+    )
+    numeric = [f for f in outcome.findings if f.rule_id == "NUMERIC_001"]
+    assert len(numeric) == 1
+    assert numeric[0].blocking is False
+    assert numeric[0].severity == "medium"
+
+
+def test_validate_numeric_placeholder_notes_does_not_downgrade() -> None:
+    """Per Q3 calibration: '-', 'n/a' и т.п. must NOT count as a real
+    disclaimer — otherwise a careless operator could silently bypass the
+    blocking gate by typing a dash.
+    """
+
+    for placeholder in ("-", "n/a", "  ", "N.A.", "—", "...", "?"):
+        payload = _load_input_fixture("shareholders_sum_over_100")
+        payload["metadata"]["notes"] = placeholder
+        outcome = stages_m1.validate_stage_3_entities(
+            payload, rule_pack=_stage_3_rule_pack()
+        )
+        numeric = [f for f in outcome.findings if f.rule_id == "NUMERIC_001"]
+        assert numeric, f"placeholder {placeholder!r} bypassed the gate"
+        assert numeric[0].blocking is True
+        assert numeric[0].severity == "high"
+
+
+def test_validate_numeric_row_is_partial_downgrade() -> None:
+    payload = _load_input_fixture("shareholders_sum_over_100")
+    payload["shareholders"][2]["is_partial"] = True
+    outcome = stages_m1.validate_stage_3_entities(
+        payload, rule_pack=_stage_3_rule_pack()
+    )
+    numeric = [f for f in outcome.findings if f.rule_id == "NUMERIC_001"]
+    assert len(numeric) == 1
+    assert numeric[0].blocking is False
+    assert numeric[0].severity == "medium"
+
+
+def test_validate_methodology_double_count() -> None:
+    """Canonical fixture triggers BOTH the unit_name overlap check
+    (RKO appears under named_leader and unnamed_leader categories) AND
+    the entity overlap check (ivanov_ii appears as named_leader and as
+    unnamed_member). Both are blocking high.
+    """
+
+    payload = _load_input_fixture("circles_double_count")
+    outcome = stages_m1.validate_stage_3_entities(
+        payload, rule_pack=_stage_3_rule_pack()
+    )
+    meth = [f for f in outcome.findings if f.rule_id == "METHODOLOGY_001"]
+    assert len(meth) == 2
+    assert all(f.blocking for f in meth)
+    # One finding describes the unit double-count; the other the
+    # entity double-count.
+    quotes = [f.quote for f in meth]
+    assert any("'rko'" in q.lower() or "rko" in q.lower() for q in quotes)
+    assert any("ivanov_ii" in q for q in quotes)
+
+
+def test_validate_methodology_unit_name_only_double_count() -> None:
+    """Pure unit_name overlap without entity overlap — RKO recorded in two
+    different category rows but with NO entity listed in either. This is
+    the precise defect described by the markdown fixture (unit appears in
+    both sections with leader unattributed in one of them) and must be
+    caught by the new unit_name check.
+    """
+
+    payload = _load_input_fixture("circles_double_count")
+    # Strip entity references so only the unit_name overlap remains.
+    for circle in payload["circles"]:
+        circle["named_leaders"] = []
+        circle["unnamed_members"] = []
+    outcome = stages_m1.validate_stage_3_entities(
+        payload, rule_pack=_stage_3_rule_pack()
+    )
+    meth = [f for f in outcome.findings if f.rule_id == "METHODOLOGY_001"]
+    assert len(meth) == 1
+    assert meth[0].blocking is True
+    assert "rko" in meth[0].quote.lower()
+
+
+def test_validate_methodology_no_finding_when_units_differ() -> None:
+    """Different unit_names under different categories must NOT trigger
+    the rule — only same unit across categories is a defect.
+    """
+
+    payload = _load_input_fixture("circles_double_count")
+    # Rename one of the RKO rows so the units no longer overlap.
+    payload["circles"][1]["unit_name"] = "Бэк-офис"
+    payload["circles"][1]["named_leaders"] = []
+    payload["circles"][1]["unnamed_members"] = []
+    outcome = stages_m1.validate_stage_3_entities(
+        payload, rule_pack=_stage_3_rule_pack()
+    )
+    assert not [f for f in outcome.findings if f.rule_id == "METHODOLOGY_001"]
+
+
+def test_validate_clean_payload_yields_no_findings() -> None:
+    payload = _load_input_fixture("shareholders_sum_over_100")
+    payload["shareholders"][2]["share_pct"] = 5.0  # 60+35+5 = 100
+    outcome = stages_m1.validate_stage_3_entities(
+        payload, rule_pack=_stage_3_rule_pack()
+    )
+    assert outcome.findings == []
+    assert outcome.blocking_findings == []
+
+
+def test_validate_raises_value_error_on_missing_rule_in_pack() -> None:
+    """Setup-level failure (T7 case #1): rule pack missing a required M1
+    rule must raise ValueError — orchestrator surfaces this as stage
+    failure, not as a finding.
+    """
+
+    # Force ENTITY_001 to fire (alias-set match) so the missing-rule lookup
+    # triggers — entity check runs first; the validator must raise on any
+    # missing required rule regardless of which check fires first.
+    payload = _load_input_fixture("entity_catalytic_invest_finance")
+    broken_pack = {"stage": "stage_3", "rules": []}  # no required M1 rules
+    with pytest.raises(ValueError, match="not found in stage_3 rule pack"):
+        stages_m1.validate_stage_3_entities(payload, rule_pack=broken_pack)
+
+
+def test_validate_raises_value_error_on_invalid_severity_in_pack() -> None:
+    payload = _load_input_fixture("entity_catalytic_invest_finance")
+    bad_pack = {
+        "stage": "stage_3",
+        "rules": [
+            {"id": "ENTITY_001", "severity": "bogus"},
+            {"id": "NUMERIC_001", "severity": "high"},
+            {"id": "METHODOLOGY_001", "severity": "high"},
+        ],
+    }
+    with pytest.raises(ValueError, match="severity"):
+        stages_m1.validate_stage_3_entities(payload, rule_pack=bad_pack)
+
+
+# ── 4.1.D — m1_findings_to_issues helper ────────────────────────────────────
+
+
+def test_m1_findings_to_issues_sets_source_and_family() -> None:
+    outcome = stages_m1.M1ValidationOutcome(
+        findings=[
+            stages_m1.M1ValidationFinding(
+                rule_id="ENTITY_001",
+                severity="high",
+                quote="x" * 12,
+                issue="dup",
+                suggested_fix="fix",
+                blocking=True,
+            ),
+            stages_m1.M1ValidationFinding(
+                rule_id="NUMERIC_001",
+                severity="medium",
+                quote="y" * 12,
+                issue="sum off",
+                suggested_fix="",
+                blocking=False,
+            ),
+        ]
+    )
+    issues = stages_m1.m1_findings_to_issues(outcome)
+    assert len(issues) == 2
+    for issue in issues:
+        assert issue.source == stages_review.ISSUE_SOURCE_M1_VALIDATOR
+    assert issues[0].rule_family == "ENTITY"
+    assert issues[1].rule_family == "NUMERIC"
+
+
+def test_m1_findings_to_issues_includes_both_blocking_and_non_blocking() -> None:
+    """Reporting layer takes all findings — gating already happened upstream
+    in the orchestrator. T8: m1_findings_to_issues does NOT filter.
+    """
+
+    outcome = stages_m1.M1ValidationOutcome(
+        findings=[
+            stages_m1.M1ValidationFinding(
+                rule_id="NUMERIC_001",
+                severity="medium",
+                quote="z" * 12,
+                issue="non-blocking with disclaimer",
+                suggested_fix="",
+                blocking=False,
+            ),
+        ]
+    )
+    issues = stages_m1.m1_findings_to_issues(outcome)
+    assert len(issues) == 1
+    assert issues[0].severity == "medium"
+
+
+# ── 4.1.E — feedback rendering ──────────────────────────────────────────────
+
+
+def test_render_blocking_feedback_with_findings() -> None:
+    outcome = stages_m1.M1ValidationOutcome(
+        findings=[
+            stages_m1.M1ValidationFinding(
+                rule_id="NUMERIC_001",
+                severity="high",
+                quote="qq",
+                issue="sum is 105",
+                suggested_fix="fix the table",
+                blocking=True,
+            ),
+        ]
+    )
+    msg = stages_m1.render_blocking_feedback(outcome)
+    assert "NUMERIC_001" in msg
+    assert "sum is 105" in msg
+    assert "fix the table" in msg
+
+
+def test_render_blocking_feedback_empty_when_clean() -> None:
+    outcome = stages_m1.M1ValidationOutcome(findings=[])
+    assert stages_m1.render_blocking_feedback(outcome) == ""
+
+
+def test_render_blocking_feedback_skips_non_blocking() -> None:
+    outcome = stages_m1.M1ValidationOutcome(
+        findings=[
+            stages_m1.M1ValidationFinding(
+                rule_id="NUMERIC_001",
+                severity="medium",
+                quote="qq",
+                issue="docs-only mismatch",
+                suggested_fix="",
+                blocking=False,
+            ),
+        ]
+    )
+    assert stages_m1.render_blocking_feedback(outcome) == ""
+
+
+# ── Phase 4 / T8 — run_consistency_review precomputed_issues integration ────
+
+
+def _make_m1_issue(rule_id: str, severity: str, quote: str, suggested: str = "") -> stages_review.ConsistencyIssue:
+    return stages_review.ConsistencyIssue(
+        rule_id=rule_id,
+        rule_family=rule_id.split("_", 1)[0],
+        severity=severity,
+        quote=quote,
+        issue=f"m1 narrative for {rule_id}",
+        suggested_fix=suggested,
+        source=stages_review.ISSUE_SOURCE_M1_VALIDATOR,
+    )
+
+
+def test_run_consistency_review_accepts_precomputed_issues(tmp_path: Path) -> None:
+    """M1 issues passed via precomputed_issues land in the unified report
+    with source="m1_validator" and the right severity.
+    """
+
+    fixture_md = (FIXTURES_DIR / "shareholders_sum_over_100.md").read_text(
+        encoding="utf-8"
+    )
+    artifact_path = tmp_path / "art.md"
+    artifact_path.write_text(fixture_md, encoding="utf-8")
+
+    args = _make_review_args(tmp_path)
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+
+    precomputed = [
+        _make_m1_issue(
+            "NUMERIC_001",
+            "high",
+            "shareholders[].share_pct sum = 105.00% (expected 100% ±0.5)",
+            suggested="fix the table",
+        ),
+    ]
+
+    # Stage 3 rule pack still has llm_check_prompt for NUMERIC_001 in
+    # baseline (T3 is applied below); patch call_claude to return empty
+    # so no extra LLM issues distort the assertion.
+    fake_call = lambda prompt, **kwargs: _mock_claude_response([])
+    original_call = stages_review.call_claude
+    stages_review.call_claude = fake_call
+    try:
+        outcome = stages_review.run_consistency_review(
+            stage_id="stage_3",
+            artifact_path=artifact_path,
+            args=args,
+            logger=_silent_review_logger(),
+            prompts_dir=PROMPTS_DIR,
+            rule_packs_dir=RULE_PACKS_DIR,
+            glossary_path=GLOSSARY_PATH,
+            precomputed_issues=precomputed,
+        )
+    finally:
+        stages_review.call_claude = original_call
+
+    assert outcome.result is not None
+    rule_ids = [i.rule_id for i in outcome.result.issues]
+    assert "NUMERIC_001" in rule_ids
+    m1_entries = [
+        i for i in outcome.result.issues
+        if i.source == stages_review.ISSUE_SOURCE_M1_VALIDATOR
+    ]
+    assert m1_entries, "M1-sourced issues missing from final report"
+    assert outcome.has_high
+    report = outcome.report_path.read_text(encoding="utf-8")
+    assert "`m1_validator`" in report
+
+
+def test_run_consistency_review_skip_when_all_empty(tmp_path: Path) -> None:
+    """Stage 5 in baseline (no pattern_active, no llm_active rules) AND no
+    precomputed_issues → skipped. Regression for T9 (lower half).
+    """
+
+    artifact_path = tmp_path / "f.md"
+    artifact_path.write_text("# stage5 artifact\n\nsome metric: 42%", encoding="utf-8")
+    args = _make_review_args(tmp_path)
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+
+    outcome = stages_review.run_consistency_review(
+        stage_id="stage_5",
+        artifact_path=artifact_path,
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+    )
+    assert outcome.skipped is True
+
+
+def test_run_consistency_review_not_skipped_when_only_precomputed(
+    tmp_path: Path,
+) -> None:
+    """T9 — even with an empty rule pack (Stage 5), supplying
+    precomputed_issues must keep the review running so M1 findings reach
+    the report. Without this guard a future M1-only stage would silently
+    skip and discard its findings.
+    """
+
+    artifact_path = tmp_path / "f.md"
+    artifact_path.write_text("# stage5 artifact\n\nsome metric: 42%", encoding="utf-8")
+    args = _make_review_args(tmp_path)
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+    args.review_stage_5 = True
+
+    precomputed = [
+        _make_m1_issue(
+            "NUMERIC_001",
+            "medium",
+            "fake m1 finding from stage 5",
+        )
+    ]
+
+    outcome = stages_review.run_consistency_review(
+        stage_id="stage_5",
+        artifact_path=artifact_path,
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+        precomputed_issues=precomputed,
+    )
+    assert outcome.skipped is False
+    assert outcome.result is not None
+    rule_ids = [i.rule_id for i in outcome.result.issues]
+    assert "NUMERIC_001" in rule_ids
+    assert outcome.report_path is not None
+    assert outcome.report_path.exists()
+
+
+def test_dedup_precedence_m1_wins_over_regex_and_llm() -> None:
+    """When M1 + regex + LLM all flag the same (rule_id, normalized_quote),
+    M1 must be the primary entry — its narrative and source survive.
+    """
+
+    quote = "shared verbatim phrase for the test"
+    m1 = _make_m1_issue("NUMERIC_001", "high", quote, suggested="m1 fix")
+    regex = stages_review.ConsistencyIssue(
+        rule_id="NUMERIC_001",
+        rule_family="NUMERIC",
+        severity="high",
+        quote=quote,
+        issue="regex narrative",
+        suggested_fix="",
+        source=stages_review.ISSUE_SOURCE_REGEX,
+    )
+    llm = stages_review.ConsistencyIssue(
+        rule_id="NUMERIC_001",
+        rule_family="NUMERIC",
+        severity="high",
+        quote=quote,
+        issue="llm narrative",
+        suggested_fix="llm fix",
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+    # Pass in non-priority order to verify precedence is by rank, not by
+    # arrival order.
+    merged = stages_review.dedup_issues([regex, llm, m1])
+    assert len(merged) == 1
+    out = merged[0]
+    assert out.source == stages_review.ISSUE_SOURCE_M1_VALIDATOR
+    assert out.issue == "m1 narrative for NUMERIC_001"
+    # m1 has a suggested_fix, so the primary's text is kept.
+    assert out.suggested_fix == "m1 fix"
+
+
+def test_dedup_m1_falls_back_to_llm_fix_when_m1_empty() -> None:
+    quote = "another shared phrase"
+    m1 = _make_m1_issue("ENTITY_001", "high", quote, suggested="")
+    llm = stages_review.ConsistencyIssue(
+        rule_id="ENTITY_001",
+        rule_family="ENTITY",
+        severity="high",
+        quote=quote,
+        issue="llm narrative",
+        suggested_fix="llm helpful suggestion",
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+    merged = stages_review.dedup_issues([m1, llm])
+    assert len(merged) == 1
+    assert merged[0].source == stages_review.ISSUE_SOURCE_M1_VALIDATOR
+    assert merged[0].suggested_fix == "llm helpful suggestion"
+
+
+def test_sanity_report_renders_m1_validator_source(tmp_path: Path) -> None:
+    """The H3 Source: line for an M1-issue must render `m1_validator`."""
+
+    artifact_path = tmp_path / "art.md"
+    artifact_path.write_text(
+        (FIXTURES_DIR / "shareholders_sum_over_100.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    args = _make_review_args(tmp_path)
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+
+    precomputed = [
+        _make_m1_issue(
+            "NUMERIC_001",
+            "high",
+            "shareholders[].share_pct sum = 105.00% (expected 100% ±0.5)",
+        )
+    ]
+
+    fake_call = lambda prompt, **kwargs: _mock_claude_response([])
+    original_call = stages_review.call_claude
+    stages_review.call_claude = fake_call
+    try:
+        outcome = stages_review.run_consistency_review(
+            stage_id="stage_3",
+            artifact_path=artifact_path,
+            args=args,
+            logger=_silent_review_logger(),
+            prompts_dir=PROMPTS_DIR,
+            rule_packs_dir=RULE_PACKS_DIR,
+            glossary_path=GLOSSARY_PATH,
+            precomputed_issues=precomputed,
+        )
+    finally:
+        stages_review.call_claude = original_call
+
+    report = outcome.report_path.read_text(encoding="utf-8")
+    assert "`m1_validator`" in report
+
+
+# ── Phase 4 — Stage 3 orchestrator integration (mocked) ─────────────────────
+
+
+import stages as stages_mod  # noqa: E402
+
+
+def _phase4_payload(case: str) -> dict:
+    return json.loads(
+        (FIXTURES_DIR / f"{case}.input.json").read_text(encoding="utf-8")
+    )
+
+
+def _mock_3a_then_3b(case_payload: dict | None):
+    """Build a call_claude mock that returns:
+    - 3b markdown when the prompt mentions "Validated 3a JSON Payload";
+    - 3a JSON otherwise.
+
+    Pass ``case_payload=None`` to return non-JSON garbage (simulates an
+    unrecoverable 3a failure).
+    """
+
+    def _mock(prompt: str, *a, **kw) -> str:
+        if "Validated 3a JSON Payload" in prompt or "Render the final Stage 3" in prompt:
+            return "# Org Structure\n\nMocked Stage 3b output."
+        if case_payload is None:
+            return "this is not JSON"
+        return "```json\n" + json.dumps(case_payload) + "\n```"
+
+    return _mock
+
+
+def test_stage_3_happy_path_returns_tuple_with_empty_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clean payload: stage_3_org_structure returns (Path, M1Outcome)
+    with no findings, no retries, and a markdown artifact on disk.
+    """
+
+    args = argparse.Namespace(
+        company="TestCo",
+        parent_company=None,
+        context=None,
+        workdir=tmp_path,
+        processing_dir=tmp_path / "_processing",
+        rule_packs_dir=RULE_PACKS_DIR,
+        language="en",
+        quality="optimal",
+        model=None,
+        timeout=60,
+        max_context_chars=stages_mod.MAX_CONTEXT_CHARS,
+        chunk_size=stages_mod.CHUNK_SIZE,
+        pass1_workers=1,
+        debug=False,
+    )
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "company.md").write_text("Some content", encoding="utf-8")
+
+    payload = _phase4_payload("shareholders_sum_over_100")
+    # Fix the sum so M1 has no blocking findings — 60 + 35 + 5 = 100.
+    payload["shareholders"][2]["share_pct"] = 5.0
+    mock = _mock_3a_then_3b(payload)
+
+    monkeypatch.setattr(stages_mod, "call_claude", mock)
+    monkeypatch.setattr(stages_mod, "call_claude_with_files", mock)
+    monkeypatch.setattr(stages_mod, "estimate_text_size", lambda files: 100)
+
+    result = stages_mod.stage_3_org_structure(args, _silent_review_logger(), PROMPTS_DIR)
+    assert isinstance(result, tuple) and len(result) == 2
+    artifact_path, outcome = result
+    assert artifact_path.exists()
+    assert outcome.findings == []
+
+
+def test_stage_3_blocking_finding_retries_then_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First 3a attempt returns a payload with NUMERIC sum mismatch
+    (blocking high). Second attempt returns a clean payload. Stage
+    succeeds; the orchestrator-visible outcome reflects the second
+    attempt's findings (empty).
+    """
+
+    bad_payload = _phase4_payload("shareholders_sum_over_100")  # sum=105
+    good_payload = dict(bad_payload)
+    good_payload["shareholders"] = [
+        dict(row) for row in bad_payload["shareholders"]
+    ]
+    good_payload["shareholders"][2]["share_pct"] = 5.0  # 60+35+5=100
+
+    call_count = {"3a": 0, "3b": 0}
+
+    def mock(prompt: str, *a, **kw) -> str:
+        if "Validated 3a JSON Payload" in prompt or "Render the final Stage 3" in prompt:
+            call_count["3b"] += 1
+            return "# Org Structure\n\n3b mocked"
+        call_count["3a"] += 1
+        payload = bad_payload if call_count["3a"] == 1 else good_payload
+        return "```json\n" + json.dumps(payload) + "\n```"
+
+    args = argparse.Namespace(
+        company="TestCo",
+        parent_company=None,
+        context=None,
+        workdir=tmp_path,
+        processing_dir=tmp_path / "_processing",
+        rule_packs_dir=RULE_PACKS_DIR,
+        language="en",
+        quality="optimal",
+        model=None,
+        timeout=60,
+        max_context_chars=stages_mod.MAX_CONTEXT_CHARS,
+        chunk_size=stages_mod.CHUNK_SIZE,
+        pass1_workers=1,
+        debug=False,
+    )
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "company.md").write_text("Some content", encoding="utf-8")
+
+    monkeypatch.setattr(stages_mod, "call_claude", mock)
+    monkeypatch.setattr(stages_mod, "call_claude_with_files", mock)
+    monkeypatch.setattr(stages_mod, "estimate_text_size", lambda files: 100)
+
+    result = stages_mod.stage_3_org_structure(args, _silent_review_logger(), PROMPTS_DIR)
+    assert result is not None
+    assert call_count["3a"] == 2
+    assert call_count["3b"] == 1
+    _, outcome = result
+    assert not outcome.blocking_findings
+
+
+def test_stage_3_fails_without_artifact_after_retry_exhaustion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If 3a never produces a clean payload (always blocking sum
+    mismatch), stage returns None — no artifact written, Stage 8a
+    must NOT be invoked (T4/T12).
+    """
+
+    bad_payload = _phase4_payload("shareholders_sum_over_100")  # always blocking
+    call_count = {"3a": 0, "3b": 0}
+
+    def mock(prompt: str, *a, **kw) -> str:
+        if "Validated 3a JSON Payload" in prompt or "Render the final Stage 3" in prompt:
+            call_count["3b"] += 1
+            return "# would be markdown"
+        call_count["3a"] += 1
+        return "```json\n" + json.dumps(bad_payload) + "\n```"
+
+    args = argparse.Namespace(
+        company="TestCo",
+        parent_company=None,
+        context=None,
+        workdir=tmp_path,
+        processing_dir=tmp_path / "_processing",
+        rule_packs_dir=RULE_PACKS_DIR,
+        language="en",
+        quality="optimal",
+        model=None,
+        timeout=60,
+        max_context_chars=stages_mod.MAX_CONTEXT_CHARS,
+        chunk_size=stages_mod.CHUNK_SIZE,
+        pass1_workers=1,
+        debug=False,
+    )
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "company.md").write_text("Some content", encoding="utf-8")
+
+    monkeypatch.setattr(stages_mod, "call_claude", mock)
+    monkeypatch.setattr(stages_mod, "call_claude_with_files", mock)
+    monkeypatch.setattr(stages_mod, "estimate_text_size", lambda files: 100)
+
+    result = stages_mod.stage_3_org_structure(args, _silent_review_logger(), PROMPTS_DIR)
+    assert result is None
+    assert call_count["3a"] == stages_mod.MAX_STAGE_3A_RETRIES
+    assert call_count["3b"] == 0
+    # No artifact must be written.
+    org_md = tmp_path / "Org Structure (Hypothesis) TestCo.md"
+    assert not org_md.exists()
+
+
+def test_stage_3_schema_failure_retry_then_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First 3a attempt returns garbage; second returns a valid clean
+    payload. Stage succeeds.
+    """
+
+    good_payload = _phase4_payload("shareholders_sum_over_100")
+    good_payload["shareholders"][2]["share_pct"] = 5.0  # 60+35+5=100
+
+    call_count = {"3a": 0, "3b": 0}
+
+    def mock(prompt: str, *a, **kw) -> str:
+        if "Validated 3a JSON Payload" in prompt or "Render the final Stage 3" in prompt:
+            call_count["3b"] += 1
+            return "# Org Structure\n\n3b mocked"
+        call_count["3a"] += 1
+        if call_count["3a"] == 1:
+            return "this is not JSON at all"
+        return "```json\n" + json.dumps(good_payload) + "\n```"
+
+    args = argparse.Namespace(
+        company="TestCo",
+        parent_company=None,
+        context=None,
+        workdir=tmp_path,
+        processing_dir=tmp_path / "_processing",
+        rule_packs_dir=RULE_PACKS_DIR,
+        language="en",
+        quality="optimal",
+        model=None,
+        timeout=60,
+        max_context_chars=stages_mod.MAX_CONTEXT_CHARS,
+        chunk_size=stages_mod.CHUNK_SIZE,
+        pass1_workers=1,
+        debug=False,
+    )
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "company.md").write_text("Some content", encoding="utf-8")
+
+    monkeypatch.setattr(stages_mod, "call_claude", mock)
+    monkeypatch.setattr(stages_mod, "call_claude_with_files", mock)
+    monkeypatch.setattr(stages_mod, "estimate_text_size", lambda files: 100)
+
+    result = stages_mod.stage_3_org_structure(args, _silent_review_logger(), PROMPTS_DIR)
+    assert result is not None
+    assert call_count["3a"] == 2
+    assert call_count["3b"] == 1

@@ -1,0 +1,68 @@
+{
+  "_comment": "Phase 4 / M1 input fixture matching circles_double_count.md. The unit 'RKO' is recorded under both category='named_leader' and category='unnamed_leader' — must trigger METHODOLOGY_001 blocking high via the unit_name overlap check. Also covers the secondary entity-overlap check (ivanov_ii listed both as named_leader and unnamed_member).",
+  "entities": [
+    {
+      "entity_id": "ivanov_ii",
+      "legal_name": "Иванов И. И.",
+      "aliases": [],
+      "entity_type": "person"
+    },
+    {
+      "entity_id": "petrov_pp",
+      "legal_name": "Петров П. П.",
+      "aliases": [],
+      "entity_type": "person"
+    }
+  ],
+  "shareholders": [],
+  "executives": [
+    {
+      "entity_id_ref": "ivanov_ii",
+      "role": "Лидер круга RKO",
+      "evidence_quote": "Иванов И. И. — лидер круга RKO",
+      "source_file": "точка_конференция_2024.md"
+    },
+    {
+      "entity_id_ref": "petrov_pp",
+      "role": "Лидер круга Эквайринг",
+      "evidence_quote": "Петров П. П. — лидер круга Эквайринг",
+      "source_file": "точка_пресс_релиз_2024-05.md"
+    }
+  ],
+  "circles": [
+    {
+      "circle_id": "rko_named",
+      "unit_name": "RKO",
+      "category": "named_leader",
+      "named_leaders": ["ivanov_ii"],
+      "unnamed_members": [],
+      "evidence_quote": "RKO | Иванов И. И. [^1]",
+      "source_file": "точка_конференция_2024.md"
+    },
+    {
+      "circle_id": "rko_unnamed",
+      "unit_name": "RKO",
+      "category": "unnamed_leader",
+      "named_leaders": [],
+      "unnamed_members": ["ivanov_ii"],
+      "evidence_quote": "RKO | функции описаны на странице «О компании»",
+      "source_file": "точка_о_компании.md"
+    },
+    {
+      "circle_id": "accounting_unnamed",
+      "unit_name": "Бухгалтерия",
+      "category": "unnamed_leader",
+      "named_leaders": [],
+      "unnamed_members": [],
+      "evidence_quote": "Бухгалтерия | лидер не раскрыт",
+      "source_file": "точка_о_компании.md"
+    }
+  ],
+  "appointments": [],
+  "external_speakers": [],
+  "metadata": {
+    "as_of_date": null,
+    "data_completeness": "full",
+    "notes": ""
+  }
+}

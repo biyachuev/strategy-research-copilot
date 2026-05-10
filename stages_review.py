@@ -83,10 +83,15 @@ _RULE_FAMILIES: tuple[str, ...] = (
 # ── data types ───────────────────────────────────────────────────────────────
 
 
-# Phase 3 (M5-light) sources. Phase 4 will add ``"m1_validator"``.
+# Phase 3 (M5-light) + Phase 4 (M1 validator) actuator sources.
 ISSUE_SOURCE_REGEX = "regex"
 ISSUE_SOURCE_LLM = "llm"
-ALLOWED_ISSUE_SOURCES: tuple[str, ...] = (ISSUE_SOURCE_REGEX, ISSUE_SOURCE_LLM)
+ISSUE_SOURCE_M1_VALIDATOR = "m1_validator"
+ALLOWED_ISSUE_SOURCES: tuple[str, ...] = (
+    ISSUE_SOURCE_REGEX,
+    ISSUE_SOURCE_LLM,
+    ISSUE_SOURCE_M1_VALIDATOR,
+)
 
 
 @dataclass(frozen=True)
@@ -559,16 +564,25 @@ def lint_artifact_with_patterns(
     return issues
 
 
+# Precedence ranking used by dedup_issues to choose the primary entry on
+# collision. Lower rank wins. Phase 4: m1_validator is the most reliable
+# (deterministic, structured JSON-space evidence), regex is verbatim
+# ``re.search().group(0)``, LLM is judgment.
+_SOURCE_PRECEDENCE: dict[str, int] = {
+    ISSUE_SOURCE_M1_VALIDATOR: 0,
+    ISSUE_SOURCE_REGEX: 1,
+    ISSUE_SOURCE_LLM: 2,
+}
+
+
 def dedup_issues(issues: list[ConsistencyIssue]) -> list[ConsistencyIssue]:
     """Merge issues that report the same ``(rule_id, normalized_quote)``.
 
-    When a regex- and an LLM-sourced issue collide:
-
-    - the regex entry is the primary (its quote is verbatim ``group(0)``);
-    - if the regex entry has an empty ``suggested_fix`` and the LLM entry
-      has one, the LLM text is merged in;
-    - the LLM ``issue`` narrative is kept only if the regex narrative is
-      empty (regex usually inherits the rule description).
+    Source precedence on collision (Phase 4): m1_validator > regex > llm.
+    The primary entry contributes ``severity``, ``quote``, ``issue`` and
+    ``source``; the secondary's ``suggested_fix`` is merged in when the
+    primary has none, and the secondary's ``issue`` narrative is used as
+    a fallback if the primary's is empty.
 
     Order is preserved by first-occurrence of each key, so the report's
     ordering remains predictable across runs.
@@ -583,10 +597,10 @@ def dedup_issues(issues: list[ConsistencyIssue]) -> list[ConsistencyIssue]:
             result.append(issue)
             continue
         existing = result[seen[key]]
+        rank_existing = _SOURCE_PRECEDENCE.get(existing.source, 99)
+        rank_new = _SOURCE_PRECEDENCE.get(issue.source, 99)
         primary, secondary = (
-            (existing, issue)
-            if existing.source == ISSUE_SOURCE_REGEX
-            else (issue, existing)
+            (existing, issue) if rank_existing <= rank_new else (issue, existing)
         )
         merged = ConsistencyIssue(
             rule_id=primary.rule_id,
@@ -944,6 +958,7 @@ def run_consistency_review(
     prompts_dir: Path,
     rule_packs_dir: Path,
     glossary_path: Path,
+    precomputed_issues: Iterable[ConsistencyIssue] = (),
 ) -> ReviewOutcome:
     """End-to-end review for a freshly produced artifact.
 
@@ -954,6 +969,18 @@ def run_consistency_review(
     - reads/writes the Stage 8a cache under
       ``args.processing_dir/stage_8a_cache/``.
 
+    ``precomputed_issues`` (Phase 4 / T8): issues produced by a
+    deterministic pre-stage actuator BEFORE Stage 8a runs. The canonical
+    user is Stage 3's M1 validator, which surfaces NUMERIC / ENTITY /
+    METHODOLOGY findings as ConsistencyIssue records with
+    ``source="m1_validator"``. The contract is strict: these must be
+    typed ConsistencyIssue values, already canonicalised by an actuator
+    that is part of the consistency-guards system — this parameter is
+    NOT a generic dump for ad-hoc issues from arbitrary code paths.
+    Precomputed issues participate in the same dedup/severity/banner
+    pipeline as regex + LLM issues; in dedup collisions they take
+    precedence over regex and LLM entries (m1_validator > regex > llm).
+
     Returns a ``ReviewOutcome`` describing the resulting status:
 
     - ``"failed"`` — strict mode + high issues, OR reviewer call failed
@@ -961,7 +988,8 @@ def run_consistency_review(
     - ``"completed_with_warnings"`` — high issues found in default mode.
     - ``"completed"`` — no high issues, OR ``--accept-high-severity`` set.
     - ``skipped=True`` — review disabled via ``--no-consistency-review`` or
-      stage not enabled (e.g. Stage 5 without ``--review-stage-5``).
+      stage has no active actuators AND no precomputed_issues were
+      supplied.
     """
 
     if getattr(args, "no_consistency_review", False):
@@ -976,10 +1004,17 @@ def run_consistency_review(
 
     processing_dir: Path = args.processing_dir
 
-    # Pre-flight: load the pack to inspect actuators. Phase 3 generalises
-    # the Phase 2 short-circuit — we now skip only when neither a
+    # Materialise precomputed issues once — used both in the skip-decision
+    # below and in the final merge. Iterables are accepted by the public
+    # signature, but we consume them eagerly to avoid surprises.
+    precomputed_list: list[ConsistencyIssue] = list(precomputed_issues)
+
+    # Pre-flight: load the pack to inspect actuators. Phase 3 generalised
+    # the Phase 2 short-circuit — we skip only when neither a
     # ``forbidden_pattern`` nor an ``llm_check_prompt`` is filled anywhere
-    # in the pack. Stage 5 (declared but unfilled) still hits this branch.
+    # in the pack. Phase 4 (T9) tightens that further: also keep going if
+    # the caller supplied precomputed_issues (M1 validator output), so an
+    # M1-only stage doesn't lose its findings to a stale skip-branch.
     try:
         rule_pack, _ = load_rule_pack(stage_id, rule_packs_dir)
     except (FileNotFoundError, ValueError, yaml.YAMLError) as exc:
@@ -987,10 +1022,10 @@ def run_consistency_review(
         return ReviewOutcome(status="failed", result=None, report_path=None)
     pattern_rules = _pattern_active_rules(rule_pack)
     llm_rules = _llm_active_rules(rule_pack)
-    if not pattern_rules and not llm_rules:
+    if not pattern_rules and not llm_rules and not precomputed_list:
         logger.info(
             "Stage 8a skipped for %s — rule pack has no active actuators "
-            "(no forbidden_pattern, no llm_check_prompt).",
+            "and no precomputed issues were supplied.",
             stage_id,
         )
         return ReviewOutcome(
@@ -1066,10 +1101,13 @@ def run_consistency_review(
             ),
         )
 
-    # Merge regex- and LLM-sourced issues for the report. Regex issues come
-    # first so that on collision the regex entry wins primary status (its
-    # quote is verbatim ``re.search().group(0)``).
-    merged_issues = dedup_issues(regex_issues + list(result.issues))
+    # Merge M1 (precomputed), regex, and LLM issues for the report. Order
+    # matches the dedup precedence ranking (m1_validator > regex > llm)
+    # so the first-occurrence preservation and the source-rank tie-break
+    # agree, and so the report's row order is stable across runs.
+    merged_issues = dedup_issues(
+        precomputed_list + regex_issues + list(result.issues)
+    )
     merged_counts = _count_by_severity(merged_issues)
     result = ReviewResult(
         issues=merged_issues,

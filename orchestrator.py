@@ -351,6 +351,7 @@ def _run_stage_8a_review(
     prompts_dir: Path,
     rule_packs_dir: Path,
     glossary_path: Path,
+    precomputed_issues=(),
 ) -> None:
     """Run Stage 8a after a successful generation stage.
 
@@ -360,6 +361,10 @@ def _run_stage_8a_review(
 
     `completed_with_warnings` is logged but not fatal — the artifact carries
     a warning banner and the Sanity-check Report sits next to it.
+
+    ``precomputed_issues`` (Phase 4): typed ConsistencyIssue values from a
+    pre-stage deterministic actuator (e.g. Stage 3's M1 validator). Passed
+    through unmodified to ``run_consistency_review``.
     """
 
     outcome = run_consistency_review(
@@ -370,6 +375,7 @@ def _run_stage_8a_review(
         prompts_dir=prompts_dir,
         rule_packs_dir=rule_packs_dir,
         glossary_path=glossary_path,
+        precomputed_issues=precomputed_issues,
     )
     if outcome.skipped:
         return
@@ -529,19 +535,31 @@ def main() -> None:
     else:
         logger.info("Stage 2 skipped")
 
-    # Stage 3
+    # Stage 3 — Phase 4: returns (artifact_path, M1ValidationOutcome) on
+    # success. M1 findings (NUMERIC / ENTITY / METHODOLOGY) are surfaced
+    # to Stage 8a as precomputed_issues so they appear in the unified
+    # Sanity-check Report with source="m1_validator". Legacy test mocks
+    # may still return just a Path; treat that as "no M1 findings".
     if from_stage <= 3 and 3 not in completed:
-        result = stage_3_org_structure(args, logger, prompts_dir)
-        if result:
+        stage_3_result = stage_3_org_structure(args, logger, prompts_dir)
+        if stage_3_result:
+            from stages_m1 import m1_findings_to_issues
+            if isinstance(stage_3_result, tuple):
+                artifact_path, m1_outcome = stage_3_result
+                precomputed = m1_findings_to_issues(m1_outcome) if m1_outcome else []
+            else:
+                artifact_path = stage_3_result
+                precomputed = []
             _run_stage_8a_review(
                 stage_id="stage_3",
                 stage_number=3,
-                artifact_path=result,
+                artifact_path=artifact_path,
                 args=args,
                 logger=logger,
                 prompts_dir=prompts_dir,
                 rule_packs_dir=rule_packs_dir,
                 glossary_path=glossary_path,
+                precomputed_issues=precomputed,
             )
             save_completed_stage(3, args.processing_dir)
             update_run_manifest(3, args, args.processing_dir)

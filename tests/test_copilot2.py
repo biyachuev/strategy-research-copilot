@@ -273,6 +273,32 @@ def test_stage1_includes_file_content_previews(tmp_path, monkeypatch, make_args,
     assert "Key priority: enterprise expansion." in captured["prompt"]
 
 
+# Phase 4: Stage 3 now goes through 3a (JSON) → M1 → 3b (markdown).
+# Tests that drive stage_3_org_structure end-to-end need their LLM mock
+# to return valid JSON on the 3a synthesize call and markdown on the
+# 3b render call. Helper below produces a schema-clean empty payload.
+_PHASE4_VALID_PAYLOAD = {
+    "entities": [],
+    "shareholders": [],
+    "executives": [],
+    "circles": [],
+    "appointments": [],
+    "external_speakers": [],
+    "metadata": {"as_of_date": None, "data_completeness": "full", "notes": ""},
+}
+
+
+def _phase4_call_claude(prompt: str, *args, **kwargs) -> str:
+    """Dual-path mock: returns 3a JSON for the extraction synthesis call,
+    markdown for the 3b render call. The 3b prompt is recognisable by its
+    "Validated 3a JSON Payload" section header.
+    """
+
+    if "Validated 3a JSON Payload" in prompt or "Render the final Stage 3" in prompt:
+        return "# Org Structure\n\nMocked Stage 3b output."
+    return "```json\n" + json.dumps(_PHASE4_VALID_PAYLOAD) + "\n```"
+
+
 def test_stage3_two_pass_uses_file_aware_calls(tmp_path, monkeypatch, make_args, silent_logger, prompts_dir):
     chunk_file = tmp_path / "chunk.md"
     chunk_file.write_text("x" * 120_000)
@@ -287,12 +313,14 @@ def test_stage3_two_pass_uses_file_aware_calls(tmp_path, monkeypatch, make_args,
         return "extract"
 
     monkeypatch.setattr(stage_mod, "call_claude_with_files", fake_call_with_files)
-    monkeypatch.setattr(stage_mod, "call_claude", lambda *a, **kw: "# Org Structure")
+    monkeypatch.setattr(stage_mod, "call_claude", _phase4_call_claude)
 
     args = make_args(tmp_path)
     output = src2.stage_3_org_structure(args, silent_logger, prompts_dir)
 
     assert output is not None
+    # Phase 4: return is (Path, M1ValidationOutcome) tuple.
+    assert isinstance(output, tuple) and len(output) == 2
     assert len(calls) == 1
     assert calls[0][1] == [chunk_file]
     assert "Extract ALL mentions" in calls[0][0]
@@ -321,7 +349,10 @@ def test_stage3_two_pass_reduces_extracts_when_combined_too_large(
         synthesis_prompts.append(prompt)
         if "Consolidate extracted organizational evidence" in prompt:
             return "condensed"
-        return "# Org Structure"
+        # Phase 4: 3a synthesize expects JSON, 3b render expects markdown.
+        if "Validated 3a JSON Payload" in prompt or "Render the final Stage 3" in prompt:
+            return "# Org Structure\n\nMocked 3b output."
+        return "```json\n" + json.dumps(_PHASE4_VALID_PAYLOAD) + "\n```"
 
     monkeypatch.setattr(stage_mod, "call_claude_with_files", fake_call_with_files)
     monkeypatch.setattr(stage_mod, "call_claude", fake_call)

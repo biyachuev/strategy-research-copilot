@@ -2531,46 +2531,197 @@ def stage_2_ddg_search(
     return saved_articles if saved_articles else None
 
 
-def stage_3_org_structure(args: Namespace, logger: logging.Logger, prompts_dir: Path) -> Path | None:
+# Phase 4 / M1 — number of 3a regeneration attempts on schema-violation or
+# blocking M1 finding before the stage fails without artifact (per T4/T12).
+# Two attempts (one initial + one retry) is the calibrated default: enough
+# to recover from a transient schema-shape miss, not enough to mask a
+# systematic prompt bug.
+MAX_STAGE_3A_RETRIES = 2
+
+
+def _stage_3a_payload(
+    args: Namespace,
+    logger: logging.Logger,
+    *,
+    materials: list[Path],
+    prompt_3a: str,
+) -> dict | None:
+    """Run Stage 3a (LLM → JSON) once. Returns parsed dict on success, or
+    None when Claude returned nothing / non-JSON. Schema violation is NOT
+    a None return — it is a recoverable signal handled by the caller via
+    ``parse_and_validate_schema``.
+    """
+
+    raw = _two_pass_or_direct(
+        materials, args, logger,
+        prompt=prompt_3a,
+        extract_prompt=(
+            f"Extract ALL mentions of people, positions, departments, "
+            f"reporting lines, and appointments for {args.company} from the "
+            f"provided files. Preserve uncertainty explicitly."
+        ),
+        extract_task="extract",
+        synthesize_task="synthesize",
+        reduction_instruction=(
+            f"Consolidate extracted organizational evidence for "
+            f"{args.company} into a compact working note."
+        ),
+        reduction_task="extract",
+    )
+    if not raw:
+        return None
+    parsed = extract_json_from_response(raw)
+    if isinstance(parsed, dict):
+        return parsed
+    if logger:
+        logger.warning(
+            "Stage 3a: model response is not a JSON object (got %s)",
+            type(parsed).__name__ if parsed is not None else "None",
+        )
+    return None
+
+
+def stage_3_org_structure(args: Namespace, logger: logging.Logger, prompts_dir: Path):
+    """Stage 3 with Phase-4 M1 gating: ``3a (LLM→JSON) → schema check →
+    M1 domain validator → retry-on-failure → 3b (LLM→markdown)``.
+
+    Returns ``(output_path, m1_outcome)`` on success, ``None`` on failure.
+    The orchestrator surfaces ``m1_outcome`` to Stage 8a via
+    ``run_consistency_review(precomputed_issues=...)``.
+
+    Failure modes (T4 / T12):
+    - 3a never returned a usable JSON payload after ``MAX_STAGE_3A_RETRIES``
+      attempts → return None, no artifact written, Stage 8a NOT invoked.
+    - 3b call returned nothing → return None, no artifact, Stage 8a NOT
+      invoked.
+    """
+
+    # Late import keeps the import graph one-way (stages → stages_m1 →
+    # stages_review; not the other direction).
+    import stages_m1
+    from stages_review import load_rule_pack
+
     logger.info("=" * 60)
     logger.info("Stage 3/6: Organizational structure")
     logger.info("=" * 60)
 
-    # Stage 3 reads source materials only — exclude Analytics/ so a rerun after Stage 5/6
-    # doesn't fold prior synthesized outputs back into org-structure evidence.
     materials = collect_materials(args.workdir, exclude_dirs={DIR_ANALYTICS})
-    template = load_prompt("stage_3_org_structure", prompts_dir)
+    template_3a = load_prompt("stage_3a_org_structure_json", prompts_dir)
+    template_3b = load_prompt("stage_3b_org_structure_render", prompts_dir)
     context = context_block(args)
     lang_instr = lang_suffix(args.language)
     output_path = args.workdir / f"Org Structure (Hypothesis) {args.company}.md"
 
-    prompt = template.format(
-        company=args.company,
-        parent_company=args.parent_company or "",
-        context=context,
-        language_instruction=lang_instr,
+    # Rule pack for the M1 validator (needs ENTITY_001 / NUMERIC_001 /
+    # METHODOLOGY_001 severities). Setup failure here → stage fails.
+    try:
+        rule_pack, _ = load_rule_pack("stage_3", args.rule_packs_dir) if hasattr(args, "rule_packs_dir") else load_rule_pack("stage_3", Path(__file__).parent / "rule_packs")
+    except Exception as exc:  # noqa: BLE001 — setup error, surface verbatim
+        logger.error("Stage 3 setup error: cannot load rule_packs/stage_3.yaml: %r", exc)
+        return None
+
+    # Use .replace instead of .format — the 3a template contains literal
+    # `{` / `}` characters in its JSON schema example that would otherwise
+    # confuse the formatter (same pattern as stages_review._build_review_prompt).
+    base_prompt_3a = (
+        template_3a
+        .replace("{company}", args.company)
+        .replace("{parent_company}", args.parent_company or "")
+        .replace("{context}", context)
+        .replace("{language_instruction}", lang_instr)
     )
-    result = _two_pass_or_direct(
-        materials, args, logger,
-        prompt=prompt,
-        extract_prompt=(
-            f"Extract ALL mentions of people, positions, departments, reporting lines, and appointments for "
-            f"{args.company} from the provided files. Preserve uncertainty explicitly."
-        ),
-        extract_task="extract",
-        synthesize_task="synthesize",
-        reduction_instruction=f"Consolidate extracted organizational evidence for {args.company} into a compact working note.",
-        reduction_task="extract",
+
+    feedback_block = ""
+    last_outcome: "stages_m1.M1ValidationOutcome | None" = None
+    payload: dict | None = None
+
+    for attempt in range(1, MAX_STAGE_3A_RETRIES + 1):
+        prompt_3a = (
+            base_prompt_3a if not feedback_block
+            else base_prompt_3a + "\n\n## Retry feedback\n\n" + feedback_block
+        )
+        logger.info("Stage 3a: attempt %d/%d", attempt, MAX_STAGE_3A_RETRIES)
+        candidate = _stage_3a_payload(
+            args, logger, materials=materials, prompt_3a=prompt_3a,
+        )
+        if candidate is None:
+            feedback_block = (
+                "Your previous response did not contain a parseable JSON "
+                "object. Return exactly one fenced JSON block matching the "
+                "schema."
+            )
+            continue
+
+        # Schema check (T7 case #2).
+        schema_res = stages_m1.parse_and_validate_schema(candidate, logger=logger)
+        if not schema_res.ok:
+            logger.warning(
+                "Stage 3a attempt %d: schema validation failed with %d error(s); "
+                "retrying with feedback.",
+                attempt,
+                len(schema_res.errors),
+            )
+            feedback_block = schema_res.feedback
+            continue
+
+        # Domain rules (T7 case #3).
+        try:
+            outcome = stages_m1.validate_stage_3_entities(
+                candidate, rule_pack=rule_pack, logger=logger,
+            )
+        except ValueError as exc:
+            # T7 case #1 — setup failure (missing rule, bad severity). Stage
+            # fails immediately; retry won't help.
+            logger.error("Stage 3 M1 setup error: %r", exc)
+            return None
+        if outcome.blocking_findings:
+            logger.warning(
+                "Stage 3a attempt %d: M1 found %d blocking finding(s); "
+                "retrying with feedback.",
+                attempt,
+                len(outcome.blocking_findings),
+            )
+            feedback_block = stages_m1.render_blocking_feedback(outcome)
+            last_outcome = outcome
+            continue
+
+        # Success: schema OK + no blocking findings (non-blocking findings
+        # are surfaced via precomputed_issues by the orchestrator).
+        payload = candidate
+        last_outcome = outcome
+        break
+
+    if payload is None:
+        logger.error(
+            "Stage 3: 3a → validator loop exhausted after %d attempt(s) "
+            "without a clean JSON payload; failing without artifact.",
+            MAX_STAGE_3A_RETRIES,
+        )
+        return None
+
+    # Stage 3b — render markdown from the validated JSON.
+    json_text = json.dumps(payload, ensure_ascii=False, indent=2)
+    prompt_3b = (
+        template_3b
+        .replace("{company}", args.company)
+        .replace("{parent_company}", args.parent_company or "")
+        .replace("{context}", context)
+        .replace("{language}", args.language)
+        .replace("{language_instruction}", lang_instr)
+        .replace("{json_payload}", json_text)
     )
-    if not result:
-        logger.error("Failed to compile org structure")
+    _effort, _model = _qp(args, "synthesize")
+    markdown = call_claude(
+        prompt_3b, _model, args.timeout, logger, effort=_effort,
+    )
+    if not markdown:
+        logger.error("Stage 3b returned no markdown — failing without artifact.")
         return None
 
     disclaimer = HYPOTHESIS_DISCLAIMER["org_structure"][args.language]
-    result = f"{disclaimer}\n\n{result}"
-    output_path.write_text(result, encoding="utf-8")
+    output_path.write_text(f"{disclaimer}\n\n{markdown}", encoding="utf-8")
     logger.info(f"Org structure saved: {output_path.name}")
-    return output_path
+    return output_path, last_outcome or stages_m1.M1ValidationOutcome(findings=[])
 
 
 def stage_4_people_profiles(args: Namespace, logger: logging.Logger, prompts_dir: Path) -> list[Path] | None:
