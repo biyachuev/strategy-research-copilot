@@ -99,11 +99,65 @@ def test_qp_respects_model_override(tmp_path, make_args):
     assert model == "haiku"
 
 
+def test_detect_jurisdiction_picks_russian_for_cyrillic_in_name():
+    """Cyrillic in company or parent name is a strong, intent-revealing signal."""
+    assert core_mod._detect_jurisdiction("Тинькофф", None, None) == "russian"
+    assert core_mod._detect_jurisdiction("MTS Bank", "АФК Система", None) == "russian"
+
+
+def test_detect_jurisdiction_picks_russian_for_explicit_ru_hint_in_context():
+    """Explicit RU hints in context (Россия / СНГ / MOEX / ЦБР / .ru) trigger Russian."""
+    assert core_mod._detect_jurisdiction("Some LLC", None, "primary market: Россия и СНГ") == "russian"
+    assert core_mod._detect_jurisdiction("ACME", None, "moex-listed issuer") == "russian"
+    assert core_mod._detect_jurisdiction("Acme", None, "domain: example.ru") == "russian"
+
+
+def test_detect_jurisdiction_ignores_cyrillic_only_context():
+    """Russian-speaking users write notes in Russian about non-Russian companies — that
+    should NOT trigger the Russian source list. Regression for a real-world false-positive
+    on e.g. Apple with --context "фокус на облачных сервисах"."""
+    assert core_mod._detect_jurisdiction("Apple", None, "фокус на облачных сервисах") == "international"
+    assert core_mod._detect_jurisdiction("OpenAI", "Microsoft", "интересует подход к safety") == "international"
+
+
+def test_detect_jurisdiction_defaults_to_international():
+    assert core_mod._detect_jurisdiction("Acme Corp", None, None) == "international"
+    assert core_mod._detect_jurisdiction("OpenAI", "Microsoft", "US AI lab") == "international"
+
+
+def test_build_jurisdiction_blocks_substitutes_company_and_picks_correct_block():
+    claude_ru, ddg_ru = core_mod._build_jurisdiction_blocks("russian", "X5")
+    # Russian-specific markers should appear; international ones should not.
+    assert "e-disclosure.ru" in claude_ru
+    assert "smart-lab.ru" in ddg_ru
+    assert "SEC" not in claude_ru
+    assert "linkedin.com/jobs" not in ddg_ru
+    # {company} placeholder must be substituted (not leak through).
+    assert '"X5"' in ddg_ru
+    assert "{company}" not in ddg_ru
+
+    claude_int, ddg_int = core_mod._build_jurisdiction_blocks("international", "Acme")
+    assert "SEC" in claude_int
+    assert "linkedin.com/jobs" in ddg_int
+    # No Russian-specific sources leak into the international block.
+    assert "e-disclosure.ru" not in claude_int
+    assert "smart-lab.ru" not in ddg_int
+
+
 def test_validate_stage1_output_by_mode():
-    assert src2.validate_stage_1_output("claude", [f"theme {i}" for i in range(5)])
-    assert not src2.validate_stage_1_output("claude", [f"theme {i}" for i in range(8)])
-    assert src2.validate_stage_1_output("ddg", [f"query {i}" for i in range(10)])
-    assert not src2.validate_stage_1_output("ddg", [f"query {i}" for i in range(5)])
+    # Claude mode: 11-20 themes. Mandatory enumerated items in the prompt now
+    # number 13 (5 narrative + 7 primary + 1 disconfirming); validator allows
+    # ±slack around the prompt's 13-16 target.
+    assert src2.validate_stage_1_output("claude", [f"theme {i}" for i in range(14)])
+    assert src2.validate_stage_1_output("claude", [f"theme {i}" for i in range(11)])
+    assert not src2.validate_stage_1_output("claude", [f"theme {i}" for i in range(10)])
+    assert not src2.validate_stage_1_output("claude", [f"theme {i}" for i in range(21)])
+    # DDG mode: 18-45 queries. Floor matches INT-jurisdiction minimum (~23 with
+    # one missing bucket); ceiling matches RU multi-segment with optional adds.
+    assert src2.validate_stage_1_output("ddg", [f"query {i}" for i in range(25)])
+    assert src2.validate_stage_1_output("ddg", [f"query {i}" for i in range(18)])
+    assert not src2.validate_stage_1_output("ddg", [f"query {i}" for i in range(15)])
+    assert not src2.validate_stage_1_output("ddg", [f"query {i}" for i in range(50)])
 
 
 def test_validate_stage4_selection_and_profile():
@@ -188,7 +242,7 @@ def test_stage1_injects_selected_search_mode_instruction(tmp_path, monkeypatch, 
 
     def fake_call(prompt, *args, **kwargs):
         captured["prompt"] = prompt
-        return json.dumps(["theme 1", "theme 2", "theme 3", "theme 4", "theme 5"])
+        return json.dumps([f"theme {i}" for i in range(1, 14)])
 
     monkeypatch.setattr(stage_mod, "call_claude", fake_call)
 
@@ -207,7 +261,7 @@ def test_stage1_includes_file_content_previews(tmp_path, monkeypatch, make_args,
 
     def fake_call(prompt, *args, **kwargs):
         captured["prompt"] = prompt
-        return json.dumps(["theme 1", "theme 2", "theme 3", "theme 4", "theme 5"])
+        return json.dumps([f"theme {i}" for i in range(1, 14)])
 
     monkeypatch.setattr(stage_mod, "call_claude", fake_call)
 
@@ -223,7 +277,7 @@ def test_stage3_two_pass_uses_file_aware_calls(tmp_path, monkeypatch, make_args,
     chunk_file = tmp_path / "chunk.md"
     chunk_file.write_text("x" * 120_000)
 
-    monkeypatch.setattr(stage_mod, "collect_materials", lambda workdir: [chunk_file])
+    monkeypatch.setattr(stage_mod, "collect_materials", lambda workdir, **kw: [chunk_file])
     monkeypatch.setattr(stage_mod, "estimate_text_size", lambda files: stage_mod.MAX_CONTEXT_CHARS + 1)
 
     calls = []
@@ -252,7 +306,7 @@ def test_stage3_two_pass_reduces_extracts_when_combined_too_large(
     chunk_a.write_text("a", encoding="utf-8")
     chunk_b.write_text("b", encoding="utf-8")
 
-    monkeypatch.setattr(stage_mod, "collect_materials", lambda workdir: [chunk_a, chunk_b])
+    monkeypatch.setattr(stage_mod, "collect_materials", lambda workdir, **kw: [chunk_a, chunk_b])
     monkeypatch.setattr(stage_mod, "estimate_text_size", lambda files: stage_mod.MAX_CONTEXT_CHARS + 1)
     monkeypatch.setattr(stage_mod, "chunk_file_list", lambda files, max_chars: [[chunk_a], [chunk_b]])
 
@@ -1042,8 +1096,9 @@ def test_stage_r0_deterministic_first_skips_claude_when_enough_docs(
             return False
 
         def text(self, query, max_results=5):
+            # Title mentions Acme so the broad-fallback pre-filter passes.
             return [
-                {"href": f"https://example.com/doc_{i}.pdf", "title": f"Doc {i}", "body": "annual report"}
+                {"href": f"https://example.com/doc_{i}.pdf", "title": f"Acme Doc {i}", "body": "annual report"}
                 for i in range(4)
             ]
 
@@ -1680,7 +1735,7 @@ def test_run_research_substage_end_to_end(tmp_path, monkeypatch, make_args, sile
     def fake_r0(company, cdir, args, logger, pdir):
         return [pdf_file]
 
-    def fake_r1r2(pdfs, md_dir, args, logger, pdir):
+    def fake_r1r2(pdfs, md_dir, args, logger, pdir, **kwargs):
         md_path = md_dir / "Acme_AR.md"
         return [{"pdf": pdf_file, "md": md_path, "page_range": "1-10", "cached": False}]
 
@@ -2081,3 +2136,187 @@ ROE[^1] growth[^2]
     section = scores["sections"]["winning_aspiration"]
     # Should still have unique_domains > 0 from filename proxy
     assert section["unique_domains"] >= 2
+
+
+# ── R0 broad-fallback candidate pre-filter ───────────────────────────────────
+
+
+def test_r0_distinctive_tokens_strips_generic_suffixes_and_transliterates():
+    """Generic banking/legal suffixes are dropped; Cyrillic tokens get a Latin form."""
+    tokens = stage_mod._r0_distinctive_tokens("Точка Банк")
+    assert "точка" in tokens
+    assert "tochka" in tokens
+    # "банк" is in _GENERIC_NAME_TOKENS and must NOT be a distinctive matcher,
+    # otherwise any random bank PDF would pass the pre-filter.
+    assert "банк" not in tokens
+    assert "bank" not in tokens
+
+
+def test_r0_distinctive_tokens_handles_punctuation_in_company_name():
+    """Regression: ``.split()`` would have returned punctuated tokens like 'acme,'
+    that can't match haystacks where the comma is absent. The regex tokenizer
+    strips punctuation so 'Acme, Inc.' yields a clean 'acme' that actually matches."""
+    tokens = stage_mod._r0_distinctive_tokens("Acme, Inc.")
+    assert "acme" in tokens
+    # Periods/commas must NOT survive into the token set.
+    assert "acme," not in tokens
+    assert "inc." not in tokens
+    # Same for Cyrillic with stray punctuation.
+    tokens_ru = stage_mod._r0_distinctive_tokens("Точка, Банк.")
+    assert "точка" in tokens_ru
+    assert "точка," not in tokens_ru
+
+
+def test_r0_distinctive_tokens_falls_open_for_pure_generic_names():
+    """If the entire name is just generic tokens (e.g., 'Bank'), don't return empty —
+    fall back to short tokens so the post-download check is still the safety net."""
+    tokens = stage_mod._r0_distinctive_tokens("Bank")
+    # Falls back to ≥3-char tokens since no distinctive ones survived.
+    assert tokens == {"bank"}
+
+
+def test_r0_candidate_mentions_company_filters_unrelated_competitor_pdf():
+    """The Точка-Банк failure mode: DDG returns an MTS / Ren-Credit / Avtodom
+    presentation as 'related'. Pre-filter must reject these *before* download."""
+    company = "Точка Банк"
+    # MTS Q2 results — title and body are about MTS, not Точка.
+    text = "PDF Viewer 220818mts_finansovye_itogi_2_kvartala_prezentaciya финансовые итоги МТС"
+    assert stage_mod._r0_candidate_mentions_company(text, company) is False
+    # Ren-Credit presentation — same story.
+    assert stage_mod._r0_candidate_mentions_company(
+        "rencredit-presentation.pdf annual report ренкредит", company,
+    ) is False
+
+
+def test_r0_candidate_mentions_company_accepts_cyrillic_and_latin_forms():
+    company = "Точка Банк"
+    # Full Cyrillic name appears verbatim.
+    assert stage_mod._r0_candidate_mentions_company(
+        "Точка Банк представляет годовой отчёт", company,
+    ) is True
+    # Latin transliteration of the distinctive token (real-world: tochka.com URL).
+    assert stage_mod._r0_candidate_mentions_company(
+        "https://tochka.com/about/investor-day-2024.pdf",  company,
+    ) is True
+    # Distinctive Cyrillic token alone.
+    assert stage_mod._r0_candidate_mentions_company(
+        "Презентация компании точка для инвесторов", company,
+    ) is True
+
+
+def test_r0_candidate_mentions_company_for_pure_generic_name():
+    """Pure-generic names ('Bank') still require the generic token in the snippet —
+    no full fall-open. Conservative; the post-download check catches the rest."""
+    assert stage_mod._r0_candidate_mentions_company("we sell groceries", "Bank") is False
+    assert stage_mod._r0_candidate_mentions_company("Bank of England report", "Bank") is True
+
+
+def test_r0_broad_ddg_pre_filter_rejects_unrelated_candidates_before_download(
+    tmp_path, monkeypatch, make_args, silent_logger, prompts_dir,
+):
+    """End-to-end regression for the Точка-Банк failure mode.
+
+    DDG returns 3 unrelated PDFs (MTS, Ren-Credit, Avtodom) plus 1 related Точка PDF.
+    With the pre-filter:
+      - the 3 unrelated must NOT be downloaded;
+      - the 1 related must be downloaded;
+      - the unrelated also must NOT count toward the documents-found threshold,
+        so Claude fallback can still trigger if the related count is low.
+    """
+    company = "Точка Банк"
+    company_dir = tmp_path / "research" / "tochka"
+    company_dir.mkdir(parents=True)
+
+    class FakeDDGS:
+        def __init__(self, timeout=30): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def text(self, query, max_results=5):
+            return [
+                # Unrelated competitors — title/body/URL contain no Точка/tochka token.
+                {
+                    "href": "https://example.com/220818mts_finansovye_itogi.pdf",
+                    "title": "PDF Viewer 220818",
+                    "body": "финансовые итоги МТС 2 квартал",
+                },
+                {
+                    "href": "https://example.com/rencredit-presentation.pdf",
+                    "title": "Rencredit Presentation",
+                    "body": "annual report ренкредит",
+                },
+                {
+                    "href": "https://example.com/avtodom-investor-presentation.pdf",
+                    "title": "Avtodom Investor Day 2024",
+                    "body": "автодом презентация для инвесторов",
+                },
+                # Genuinely related — Latin transliteration in URL must trigger a match.
+                {
+                    "href": "https://tochka.com/ir/tochka-bank-investor-day-2024.pdf",
+                    "title": "Tochka Bank Investor Day 2024",
+                    "body": "annual presentation for МСБ segment",
+                },
+            ]
+
+    downloaded: list[str] = []
+
+    def fake_download(url, dest, logger):
+        downloaded.append(url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"%PDF")
+        return dest
+
+    # Stub the post-download cover-page heuristic so we can assert pre-filter
+    # behaviour in isolation (the Tochka PDF doesn't have a real cover here).
+    monkeypatch.setattr(stage_mod, "DDGS", FakeDDGS)
+    monkeypatch.setattr(stage_mod, "requests", None)
+    monkeypatch.setattr(stage_mod, "download_pdf", fake_download)
+    monkeypatch.setattr(stage_mod, "_quick_relevance_check", lambda *a, **k: True)
+    # Don't let Claude fallback fabricate extra docs in this test.
+    monkeypatch.setattr(stage_mod, "call_claude", lambda *a, **k: None)
+
+    args = make_args(tmp_path)
+    result = stage_mod.stage_r0_discover_ir(company, company_dir, args, silent_logger, prompts_dir)
+
+    # Only the genuinely related URL must be downloaded.
+    assert len(downloaded) == 1
+    assert "tochka.com" in downloaded[0]
+    # And the unrelated MTS/Rencredit/Avtodom PDFs never reach the disk.
+    assert not any("mts_finansovye" in url for url in downloaded)
+    assert not any("rencredit" in url for url in downloaded)
+    assert not any("avtodom" in url for url in downloaded)
+    assert len(result) == 1
+
+
+def test_r0_broad_ddg_pre_filter_does_not_apply_to_known_host_search(
+    tmp_path, monkeypatch, make_args, silent_logger,
+):
+    """Targeted ``site:`` queries (known-host / market-specific) skip the pre-filter:
+    those sources are already constrained, so a generic-titled PDF on a known IR
+    domain is presumed relevant. Regression to make sure we didn't accidentally
+    apply the broad-fallback gate to targeted searches."""
+    company = "OZON"
+
+    class FakeDDGS:
+        def __init__(self, timeout=30): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def text(self, query, max_results=5):
+            # Title doesn't mention OZON — would be rejected if pre-filter were active.
+            return [{
+                "href": "https://ir.example.com/upload/Q1_2025.pdf",
+                "title": "Q1 2025 Results",
+                "body": "First quarter results",
+            }]
+
+    monkeypatch.setattr(stage_mod, "DDGS", FakeDDGS)
+    monkeypatch.setattr(stage_mod, "requests", None)
+    monkeypatch.setattr(stage_mod, "_r0_validate_url", lambda *a, **k: True)
+
+    # Build a metadata stub with a known host — exercises _r0_known_host_search,
+    # which calls _r0_ddg_search_urls WITHOUT require_company_match.
+    args = make_args(tmp_path)
+    meta = stage_mod._R0Meta(market="US", known_hosts=["ir.example.com"])
+    docs = stage_mod._r0_known_host_search(company, meta, args, silent_logger)
+    # Result accepted despite no OZON mention in title/body (URL has "ir.example.com",
+    # which doesn't contain "ozon" either) — proving the pre-filter is OFF here.
+    assert len(docs) >= 1

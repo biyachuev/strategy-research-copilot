@@ -6,6 +6,7 @@ This module holds constants, Claude I/O helpers, corpus handling, conversion,
 resume state, and lightweight contract validation.
 """
 
+import hashlib
 import ipaddress
 import json
 import logging
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import time
 from argparse import Namespace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -297,12 +299,24 @@ def extract_json_from_response(text: str):
 
 
 def validate_stage_1_output(search_engine: str, queries: list[str]) -> bool:
+    """Sanity-check Stage 1 output volume.
+
+    Bounds are deliberately wider than the prompt's stated range so a +1/-1 wobble
+    around the target doesn't kill the run. Lower bound = "did the model actually
+    cover the mandatory items"; upper bound = "did the model not run away".
+    """
     if not queries:
         return False
     if search_engine == "claude":
-        return 5 <= len(queries) <= 7
+        # Prompt asks for 13-16 themes. Accept 11-20: covers mandatory items
+        # (13) with two-item slack on the floor (model occasionally collapses two
+        # closely related buckets) and four on the ceiling (jurisdiction overflow).
+        return 11 <= len(queries) <= 20
     if search_engine == "ddg":
-        return 10 <= len(queries) <= 15
+        # Prompt asks for 22-35 queries. Accept 18-45: floor handles INT-jurisdiction
+        # company (~23 mandatory) with mild wobble; ceiling handles RU multi-segment
+        # (~32 mandatory) with optional refinements.
+        return 18 <= len(queries) <= 45
     return False
 
 
@@ -596,12 +610,129 @@ def call_claude_with_files(
 def _build_search_mode_instruction(search_engine: str) -> str:
     if search_engine == "claude":
         return (
-            "You are in Claude WebSearch mode. Return exactly 5-7 broad research themes as a JSON array of strings. "
+            "You are in Claude WebSearch mode. Return 13-16 broad research themes as a JSON array of strings. "
             "Do not return DDG-style keyword queries."
         )
     return (
-        "You are in DuckDuckGo mode. Return exactly 10-15 concrete search-engine queries as a JSON array of strings. "
+        "You are in DuckDuckGo mode. Return 22-35 concrete search-engine queries as a JSON array of strings. "
         "Do not return broad research themes."
+    )
+
+
+# ── Stage 1: jurisdiction routing ─────────────────────────────────────────────
+# The Stage 1 prompt used to embed both Russian-specific and International-specific
+# source lists side-by-side and ask the model to pick. That bloated the prompt and
+# wasted tokens on the irrelevant block. Instead, we detect jurisdiction in Python
+# and inject only the relevant source list into the prompt.
+
+_CYRILLIC_RE = re.compile(r"[Ѐ-ӿ]")
+_RU_HINTS = (
+    "россия", "россии", "российск", "рф", "снг", "russia", "russian",
+    ".ru", "moex", "цбр",
+)
+
+
+def _detect_jurisdiction(company: str, parent_company: str | None, context: str | None) -> str:
+    """Decide whether to pull Russian or International source lists for Stage 1.
+
+    Heuristic:
+      - Cyrillic in ``company`` or ``parent_company`` → Russian. The entity name
+        itself being in Cyrillic is a strong, intent-revealing signal.
+      - For ``context``, Cyrillic alone is NOT enough: Russian-speaking users
+        routinely write notes in Russian about non-Russian companies (e.g. Apple
+        with --context "фокус на облачных сервисах"). We require an explicit RU
+        hint substring (Россия / РФ / СНГ / .ru / MOEX / ЦБР) anywhere in the blob.
+      - Otherwise International.
+
+    Tradeoff: this leans toward "international" when the signal is ambiguous, on
+    the assumption that the international source list is the broader default and
+    a false negative just means missing some specialised RU disclosure sources
+    (which the user can fix by including "Россия" in --context).
+    """
+    name_blob = " ".join(filter(None, [company, parent_company or ""]))
+    if _CYRILLIC_RE.search(name_blob):
+        return "russian"
+    full_blob = " ".join(filter(None, [name_blob, context or ""])).lower()
+    if any(hint in full_blob for hint in _RU_HINTS):
+        return "russian"
+    return "international"
+
+
+_CLAUDE_RU_SOURCES_BLOCK = """\
+**Required (Russian-jurisdiction sources):**
+- **IT-status corporate disclosure** — `docs.<domain>/ao-<slug>-it-kompaniya` or similar; lists own software & databases for tax-status purposes. Also federal registry: `reestr.minsvyaz.ru` / `reestr.digital.gov.ru`.
+- **Vacancies on hh.ru** as a complement: `site:hh.ru "{company}"`, plus Habr Career: `site:career.habr.com "{company}"`.
+- **Disclosure aggregators**: `e-disclosure.ru`, `disclosure.moex.com`.
+- **Russian rating agency releases (NOT just rating decisions)**: `raexpert.ru/releases/`, `acra-ratings.ru/press-releases/`, `nra-ratings.ru/`. Releases contain dense analyst commentary on strategy and positioning.
+- **ЦБ РФ regulator card** (for licensed financial entities — banks, NBFIs, insurers, asset managers): `cbr.ru/finorg/foinfo/?ogrn=<OGRN>`, also try `site:cbr.ru/finorg "{company}"`. Authoritative regulator data: license number, ownership, capital, key dates.
+- **ЦБ РФ press releases** — `site:cbr.ru/press "{company}"`. Broader than `/finorg/`: license events, regulatory actions, sector reviews, official statements about the entity.
+- **Banki.ru — customer reviews and reputation** (for RU banks / NBFIs / insurers): `site:banki.ru/services/responses/bank "{company}"`. **Primary source for counter-signals**: customer complaints, blockings under 115-FZ, negative reviews. Also `banki.ru/banks/bank/<slug>/` for independent financial scorecards.
+- **Smart-Lab** (independent retail-investor blog with dense financial analysis — strong antidote to company-controlled material): `site:smart-lab.ru "{company}"`.
+- **Cbonds** (Russian fixed-income / bonds / credit market data and news — for any bond-issuing entity): `site:cbonds.ru "{company}"`.
+- **Markswebb specific research reports** (NOT just generic "Markswebb") — both domains used: `site:markswebb.com/research "{company}"`, `site:markswebb.ru/report "{company}"`. Plus industry-specific reports: `markswebb <industry> rank <year>` (e.g. "Business Online Banking Rank 2024"). Primary UX research source for RU banking/fintech.
+- **RuWiki** (Russian Wikipedia alternative — sometimes better RU-specific coverage): `site:ruwiki.ru "{company}"`.
+- **Other industry rankings**: Frank RG, BIBR.
+"""
+
+_CLAUDE_INT_SOURCES_BLOCK = """\
+**Required (International-jurisdiction sources):**
+- **SEC filings (US-listed)** — 10-K Item 1 (Business), 10-K Item 1A (Risk Factors), DEF 14A proxy statement. SEC EDGAR full-text search.
+- **Annual integrated reports / capital markets day decks** (EU/UK/APAC public companies).
+- **ESG / sustainability reports** — often reveal operating model and stakeholder priorities.
+- **Vacancies on LinkedIn Jobs, Glassdoor, Indeed** — plus `careers.<domain>` / `jobs.<domain>`.
+- **International rating agency press releases** — Moody's, S&P Global Ratings, Fitch Ratings.
+- **Industry analyst notes** — Gartner, Forrester, IDC (where relevant).
+"""
+
+_DDG_RU_SOURCES_BLOCK = """\
+**Russian-jurisdiction queries (always include):**
+- `site:hh.ru "{company}"`, `site:career.habr.com "{company}"`
+- `site:reestr.minsvyaz.ru "{company}"`, `site:reestr.digital.gov.ru "{company}"`
+- `site:raexpert.ru/releases "{company}"`, `site:acra-ratings.ru/press-releases "{company}"`
+- `site:e-disclosure.ru "{company}"`, `site:disclosure.moex.com "{company}"`
+- `site:cbr.ru/finorg "{company}"` (для лицензированных финансовых организаций)
+- `site:cbr.ru/press "{company}"` (пресс-релизы ЦБ — лицензии, регуляторные действия)
+- `site:banki.ru/banks/bank "{company}"` (рейтинги/финансовые показатели для банков)
+- `site:smart-lab.ru "{company}"` (независимый финансовый анализ)
+- `site:cbonds.ru "{company}"` (для эмитентов облигаций)
+- `site:markswebb.com/research "{company}"`, `site:markswebb.ru/report "{company}"`, `markswebb <industry> rank <year>`
+- `site:ruwiki.ru "{company}"`
+- `{company} карьера культура ценности`
+
+**Russian-language disconfirming queries (always include):**
+- `"{company}" иск OR штраф OR расследование`
+- `"{company}" жалобы OR недовольство клиентов`
+- `"{company}" сокращения OR увольнения`
+- `"{company}" провалила OR не достигла`
+- `site:banki.ru/services/responses/bank "{company}"` (отзывы клиентов — primary source for counter-signals: блокировки, негатив, 115-ФЗ)
+"""
+
+_DDG_INT_SOURCES_BLOCK = """\
+**International-jurisdiction queries (always include):**
+- `site:linkedin.com/jobs "{company}"`, `site:glassdoor.com "{company}"`
+- `site:sec.gov "{company}" 10-K` (for US-listed)
+- `site:moodys.com OR site:spglobal.com OR site:fitchratings.com "{company}"`
+- `"{company}" annual report integrated report ESG`
+"""
+
+
+def _build_jurisdiction_blocks(jurisdiction: str, company: str) -> tuple[str, str]:
+    """Return ``(claude_block, ddg_block)`` for the resolved jurisdiction.
+
+    Each block is a chunk of markdown listing jurisdiction-specific sources to be
+    interpolated into the matching mode section of the Stage 1 prompt template.
+    The ``{company}`` placeholder is substituted here so only one round of
+    ``str.format`` happens at the call site (avoiding KeyError on stray braces).
+    """
+    if jurisdiction == "russian":
+        claude_block = _CLAUDE_RU_SOURCES_BLOCK
+        ddg_block = _DDG_RU_SOURCES_BLOCK
+    else:
+        claude_block = _CLAUDE_INT_SOURCES_BLOCK
+        ddg_block = _DDG_INT_SOURCES_BLOCK
+    return (
+        claude_block.replace("{company}", company),
+        ddg_block.replace("{company}", company),
     )
 
 
@@ -658,9 +789,21 @@ def _is_ir_sidecar_pdf_path(rel_parts: tuple[str, ...]) -> bool:
     return False
 
 
-def collect_materials(workdir: Path, extensions: set[str] | None = None) -> list[Path]:
+def collect_materials(
+    workdir: Path,
+    extensions: set[str] | None = None,
+    *,
+    exclude_dirs: set[str] | None = None,
+) -> list[Path]:
+    """Collect markdown source files for analytical stages.
+
+    ``exclude_dirs`` is a set of directory names to skip on top of the always-excluded
+    generated outputs (e.g., pass ``{DIR_ANALYTICS}`` for Stage 5 so it doesn't re-ingest
+    its own previous output during a rerun).
+    """
     if extensions is None:
         extensions = {".md"}
+    excluded: set[str] = set(exclude_dirs) if exclude_dirs else set()
     result = []
     for p in workdir.rglob("*"):
         try:
@@ -670,6 +813,7 @@ def collect_materials(workdir: Path, extensions: set[str] | None = None) -> list
         if any(
             part in (DIR_PROCESSING, "__pycache__", "prompts")
             or part in _GENERATED_OUTPUT_DIR_NAMES
+            or part in excluded
             or part.startswith(".")
             for part in rel_parts
         ):
@@ -727,6 +871,243 @@ def chunk_file_list(file_paths: list[Path], max_chars: int = CHUNK_SIZE) -> list
     if current:
         chunks.append(current)
     return chunks
+
+
+_HEADING_RE = re.compile(r"^(#{1,6}\s+\S.*)$", re.MULTILINE)
+
+
+def _split_markdown_text(text: str, max_chars: int) -> list[str]:
+    """Split markdown into pieces no larger than ``max_chars``, preferring heading boundaries."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return [text]
+
+    matches = list(_HEADING_RE.finditer(text))
+    if matches:
+        boundaries: list[int] = []
+        if matches[0].start() > 0:
+            boundaries.append(0)
+        boundaries.extend(m.start() for m in matches)
+        boundaries.append(len(text))
+        sections = [text[boundaries[i]:boundaries[i + 1]] for i in range(len(boundaries) - 1)]
+
+        merged: list[str] = []
+        current = ""
+        for sec in sections:
+            if current and len(current) + len(sec) > max_chars:
+                merged.append(current)
+                current = sec
+            else:
+                current += sec
+        if current:
+            merged.append(current)
+
+        result: list[str] = []
+        for piece in merged:
+            if len(piece) <= max_chars:
+                result.append(piece)
+            else:
+                result.extend(_split_markdown_by_lines(piece, max_chars))
+        return [p for p in result if p.strip()]
+    return _split_markdown_by_lines(text, max_chars)
+
+
+def _hard_slice(text: str, max_chars: int) -> list[str]:
+    """Split *text* into fixed-size chunks of at most *max_chars* characters."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return [text] if text else []
+    return [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
+
+
+def _split_markdown_by_lines(text: str, max_chars: int) -> list[str]:
+    """Split *text* on newline boundaries; hard-slice any single line that exceeds *max_chars*.
+
+    Without the hard-slice fallback, a single line longer than ``max_chars`` would be
+    emitted unchanged and break the contract advertised by ``_split_markdown_text``
+    (pieces no larger than ``max_chars``).
+    """
+    if max_chars <= 0:
+        return [text]
+    parts: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        # If the line itself exceeds the budget, flush current and hard-slice the line.
+        if len(line) > max_chars:
+            if current:
+                parts.append(current)
+                current = ""
+            parts.extend(_hard_slice(line, max_chars))
+            continue
+        addition = (("\n" + line) if current else line)
+        if current and len(current) + len(addition) > max_chars:
+            parts.append(current)
+            current = line
+        else:
+            current = current + addition if current else line
+    if current:
+        parts.append(current)
+    return [p for p in parts if p.strip()]
+
+
+_SPLIT_ALIASES_FILENAME = "_split_aliases.json"
+
+
+def split_large_markdown_files(
+    file_paths: list[Path],
+    max_chars: int,
+    split_dir: Path,
+) -> tuple[list[Path], dict[str, str]]:
+    """Pre-split markdown files larger than ``max_chars`` into smaller pieces.
+
+    Splits are written into ``split_dir`` (named ``<stem>__partNN.md``) so downstream
+    chunking can group them with other small files. Files at or below ``max_chars``,
+    files that fail to split into >1 piece, and non-markdown files are returned as-is.
+
+    Each split file gets a header comment identifying the original source so a model
+    that reads the chunk has explicit context about which file the content came from.
+
+    Returns a tuple of:
+      - the resolved file list (originals or split parts)
+      - an alias map ``{split_basename: original_basename}`` so downstream Pass 1
+        outputs that cite split filenames can be rewritten back to the original.
+        The map is also persisted to ``split_dir/_split_aliases.json`` for resume.
+    """
+    alias_map: dict[str, str] = {}
+    if max_chars <= 0:
+        return list(file_paths), alias_map
+    split_dir.mkdir(parents=True, exist_ok=True)
+    result: list[Path] = []
+    for p in file_paths:
+        try:
+            size = p.stat().st_size
+        except OSError:
+            result.append(p)
+            continue
+        if size <= max_chars or p.suffix.lower() != ".md":
+            result.append(p)
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            result.append(p)
+            continue
+        parts = _split_markdown_text(text, max_chars)
+        if len(parts) <= 1:
+            result.append(p)
+            continue
+        total_parts = len(parts)
+        wrote_any = False
+        for i, part_text in enumerate(parts, 1):
+            split_path = split_dir / f"{p.stem}__part{i:02d}.md"
+            header = (
+                f"<!-- Source: {p.name} (part {i}/{total_parts}) -->\n"
+                f"<!-- Cite this content as `{p.name}`, NOT as `{split_path.name}` -->\n\n"
+            )
+            try:
+                split_path.write_text(header + part_text, encoding="utf-8")
+            except OSError:
+                result.append(p)
+                wrote_any = False
+                break
+            wrote_any = True
+            result.append(split_path)
+            alias_map[split_path.name] = p.name
+        if wrote_any and alias_map:
+            try:
+                aliases_path = split_dir / _SPLIT_ALIASES_FILENAME
+                # Merge with any prior aliases (resume across runs that split different files).
+                existing: dict[str, str] = {}
+                if aliases_path.exists():
+                    try:
+                        existing = json.loads(aliases_path.read_text(encoding="utf-8"))
+                        if not isinstance(existing, dict):
+                            existing = {}
+                    except (json.JSONDecodeError, OSError):
+                        existing = {}
+                existing.update(alias_map)
+                aliases_path.write_text(
+                    json.dumps(existing, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+    return result, alias_map
+
+
+_SPLIT_FILENAME_PATTERN = re.compile(r"\b([^\s\[\]`,./\\]+?)__part\d{2,}(\.md)\b")
+
+
+def rewrite_split_filenames(text: str, alias_map: dict[str, str]) -> str:
+    """Rewrite ``foo__partNN.md`` references back to the original ``foo.md``.
+
+    Used after Pass 1 extraction so ``[SRC: ...]`` tags emitted by the model against
+    split chunk filenames don't leak into Stage 5/6 outputs and get rejected by
+    citation validation (which knows only the original corpus filenames).
+
+    Falls back to the regex even when ``alias_map`` is empty so naïve `__partNN.md`
+    references from a model with stale context still get normalised.
+    """
+    if not text:
+        return text
+
+    def _resolve(stem: str, ext: str) -> str:
+        candidate = f"{stem}{ext}"  # e.g., "foo.md"
+        # Prefer the alias map if it knows this split; otherwise fall back to the stem.
+        for split_name, original in alias_map.items():
+            if split_name.startswith(stem + "__part"):
+                return original
+        return candidate
+
+    def _sub(match: re.Match) -> str:
+        return _resolve(match.group(1), match.group(2))
+
+    return _SPLIT_FILENAME_PATTERN.sub(_sub, text)
+
+
+def _file_content_hash(path: Path) -> str:
+    """Stable content hash for a file. ``""`` on read error so callers stay deterministic."""
+    try:
+        h = hashlib.sha1()
+        with path.open("rb") as f:
+            while True:
+                block = f.read(65536)
+                if not block:
+                    break
+                h.update(block)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def chunk_fingerprint(
+    chunks: list[list[Path]],
+    extra: str | None = None,
+) -> str:
+    """Stable short hash over chunk content + chunking layout, plus optional ``extra``.
+
+    The fingerprint is intentionally content-aware so the Pass 1 cache invalidates when:
+      - any input file's bytes change (even if the size stays the same), or
+      - any cross-cutting parameter encoded in ``extra`` changes (e.g. prompt template,
+        model, effort, language).
+
+    File ``mtime`` is *not* included — re-saving a file with identical content shouldn't
+    bust the cache. Position in the chunk list and chunk boundaries DO affect the hash,
+    because Pass 1 indexes results by chunk number.
+    """
+    h = hashlib.sha1()
+    if extra:
+        h.update(b"extra:")
+        h.update(extra.encode("utf-8"))
+        h.update(b"\n")
+    for chunk in chunks:
+        for p in chunk:
+            try:
+                size = p.stat().st_size
+            except OSError:
+                size = 0
+            content_hash = _file_content_hash(p)
+            h.update(f"{p.name}:{size}:{content_hash}\n".encode("utf-8"))
+        h.update(b"|")
+    return h.hexdigest()[:16]
 
 
 def _find_clean_cutoff(text: str, max_chars: int) -> int:
@@ -1545,7 +1926,7 @@ def download_pdf(url: str, dest: Path, logger: logging.Logger) -> Path | None:
 
     headers = browser_headers(url, accept_pdf=True)
     try:
-        with requests.get(url, timeout=60, headers=headers, stream=True) as resp:
+        with requests.get(url, timeout=600, headers=headers, stream=True) as resp:
             resp.raise_for_status()
             content_type = resp.headers.get("Content-Type", "")
             if not any(t in content_type.lower() for t in ["pdf", "octet-stream"]):
@@ -1807,3 +2188,155 @@ def save_completed_stage(stage: int, processing_dir: Path) -> None:
             data = {}
     data[str(stage)] = True
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# Args fields persisted to run_args.json for reproducibility. We list them
+# explicitly (rather than dumping vars(args) wholesale) so:
+#   - operational/internal fields (debug, processing_dir, _warn_optimal_claude)
+#     don't pollute the artefact;
+#   - any new CLI flag is a deliberate "include in reproducibility record" decision.
+_RUN_ARGS_FIELDS = (
+    "company",
+    "parent_company",
+    "context",
+    "workdir",
+    "research_dir",
+    "research_companies",
+    "language",
+    "quality",
+    "model",
+    "search_engine",
+    "skip_search",
+    "skip_research",
+    "research_only",
+    "enable_stage_4",
+    "auto_delete_profiles",
+    "from_stage",
+    "max_articles",
+    "timeout",
+    "max_context_chars",
+    "chunk_size",
+    "research_workers",
+    "download_workers",
+    "future_timeout",
+    "http_max_bytes",
+    "pass1_workers",
+    "stage4_workers",
+    "stage4_min_local_files",
+    "r0_claude_timeout",
+    "ir_domain",
+    "ir_url",
+    "ir_pdf_url",
+    "pdf_converter",
+    "clean",
+    "no_consistency_review",
+    "strict_consistency",
+    "accept_high_severity",
+    "review_stage_5",
+)
+
+
+def _jsonable(value):
+    """Convert argparse values that aren't natively JSON-serializable (Path, etc.)."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, list):
+        return [_jsonable(v) for v in value]
+    return value
+
+
+def write_run_args(args: Namespace, processing_dir: Path) -> None:
+    """Persist resolved run arguments to ``_processing/run_args.json``.
+
+    Why: --context (and other flags) are not part of the startup banner, so a
+    completed run leaves no trace of how it was invoked. That breaks reproducibility
+    — re-running a months-old analysis required digging through shell history.
+    Writing every CLI parameter to disk at the start of each run makes the
+    invocation an artifact, separate from the per-stage ``run_manifest.json``
+    audit trail.
+
+    The file is overwritten on every run (most recent invocation wins). Each entry
+    is timestamped so a chain of edits / resumes / re-runs against the same workdir
+    is at least dateable.
+    """
+    processing_dir.mkdir(parents=True, exist_ok=True)
+    payload: dict = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    for field in _RUN_ARGS_FIELDS:
+        if hasattr(args, field):
+            payload[field] = _jsonable(getattr(args, field))
+    path = processing_dir / "run_args.json"
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def update_run_manifest(
+    stage: int,
+    args: Namespace,
+    processing_dir: Path,
+    *,
+    materials_fingerprint: str | None = None,
+) -> None:
+    """Append a per-stage record (model, search_mode, params, timestamp) to ``run_manifest.json``.
+
+    Why: Stage 7 (and downstream consumers of artifacts) need a way to tell whether the
+    strategy on disk reflects the current corpus and parameters. The manifest is the
+    audit trail that lets an operator (or a future Stage 7 staleness check) reason about
+    that without re-running everything.
+    """
+    processing_dir.mkdir(parents=True, exist_ok=True)
+    path = processing_dir / "run_manifest.json"
+    data: dict = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (json.JSONDecodeError, OSError, TypeError, ValueError):
+            data = {}
+    runs = data.setdefault("runs", [])
+    if not isinstance(runs, list):
+        runs = []
+        data["runs"] = runs
+    runs.append({
+        "stage": stage,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
+        "model": getattr(args, "model", None),
+        "quality": getattr(args, "quality", None),
+        "search_engine": "off" if getattr(args, "skip_search", False) else getattr(args, "search_engine", None),
+        "language": getattr(args, "language", None),
+        "from_stage": getattr(args, "from_stage", 0),
+        "materials_fingerprint": materials_fingerprint,
+    })
+    try:
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_completed_from_stage(stage: int, processing_dir: Path) -> None:
+    """Drop completed-stage markers for all stages >= ``stage``.
+
+    Why: ``--from-stage N`` must rerun stage N even if a previous run already
+    marked it completed; otherwise the resume condition silently skips it.
+    """
+    path = processing_dir / "completed_stages.json"
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, TypeError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    pruned: dict[str, object] = {}
+    for k, v in data.items():
+        try:
+            if int(k) < stage:
+                pruned[k] = v
+        except (TypeError, ValueError):
+            pruned[k] = v
+    path.write_text(json.dumps(pruned, ensure_ascii=False, indent=2), encoding="utf-8")

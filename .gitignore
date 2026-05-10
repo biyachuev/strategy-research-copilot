@@ -7,6 +7,10 @@ __pycache__/
 _perf/
 TODO_PUBLISH.md
 
+# AI session logs and per-task user prompt notes — kept local.
+.ai-sessions.md
+docs/_phase_*_prompt.md
+
 .venv/
 venv/
 env/

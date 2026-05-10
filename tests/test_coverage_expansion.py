@@ -822,3 +822,806 @@ def test_find_clean_cutoff_falls_back_to_max_chars():
     text = "x" * 500
     cutoff = core_mod._find_clean_cutoff(text, 200)
     assert cutoff == 200
+
+
+# ── T1: --from-stage forces rerun even if stage was previously completed ─────
+
+
+def test_clear_completed_from_stage_drops_at_or_above_threshold(tmp_path):
+    processing_dir = tmp_path / "_processing"
+    processing_dir.mkdir(parents=True, exist_ok=True)
+    state_file = processing_dir / "completed_stages.json"
+    state_file.write_text(
+        json.dumps({"1": True, "2": True, "3": True, "4": True, "5": True, "6": True}),
+        encoding="utf-8",
+    )
+
+    core_mod.clear_completed_from_stage(4, processing_dir)
+
+    remaining = json.loads(state_file.read_text(encoding="utf-8"))
+    assert remaining == {"1": True, "2": True, "3": True}
+
+
+def test_clear_completed_from_stage_no_state_file_is_noop(tmp_path):
+    processing_dir = tmp_path / "_processing"
+    processing_dir.mkdir(parents=True, exist_ok=True)
+    core_mod.clear_completed_from_stage(3, processing_dir)
+    assert not (processing_dir / "completed_stages.json").exists()
+
+
+def test_main_reruns_completed_stage_when_from_stage_requests_it(
+    tmp_path, monkeypatch, make_args
+):
+    """Regression for T1: --from-stage 5 must rerun stage 5 even if it was
+    already marked completed in a prior run."""
+    import orchestrator as src2
+
+    args = make_args(tmp_path)
+    args.skip_search = True
+    args.from_stage = 5
+
+    processing_dir = tmp_path / "_processing"
+    processing_dir.mkdir(parents=True, exist_ok=True)
+    (processing_dir / "completed_stages.json").write_text(
+        json.dumps({"1": True, "2": True, "3": True, "5": True, "6": True}),
+        encoding="utf-8",
+    )
+
+    calls = []
+    monkeypatch.setattr(src2, "parse_args", lambda: args)
+    monkeypatch.setattr(src2, "convert_documents", lambda *a, **kw: [])
+    monkeypatch.setattr(src2, "run_research_substage", lambda *a, **kw: [])
+    monkeypatch.setattr(src2, "stage_5_facts_and_figures",
+                        lambda *a, **kw: calls.append("stage5") or (tmp_path / "facts.md"))
+    monkeypatch.setattr(src2, "stage_6_generate_strategy",
+                        lambda *a, **kw: calls.append("stage6") or (tmp_path / "strategy.md"))
+    monkeypatch.setattr(src2, "stage_7_confidence", lambda *a, **kw: None)
+
+    src2.main()
+    assert calls == ["stage5", "stage6"]
+
+
+# ── T2: Stage 7 staleness guard + run manifest ────────────────────────────────
+
+
+def test_update_run_manifest_appends_stage_records(tmp_path, make_args):
+    args = make_args(tmp_path)
+    processing_dir = tmp_path / "_processing"
+
+    core_mod.update_run_manifest(3, args, processing_dir)
+    core_mod.update_run_manifest(5, args, processing_dir)
+
+    manifest = json.loads((processing_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["runs"]) == 2
+    assert [r["stage"] for r in manifest["runs"]] == [3, 5]
+    assert all("timestamp" in r and "model" in r and "search_engine" in r for r in manifest["runs"])
+
+
+def test_stage7_warns_when_strategy_older_than_materials(
+    tmp_path, monkeypatch, make_args, caplog
+):
+    import os
+
+    strategy = tmp_path / "Strategy (Hypothesis) TestCo.md"
+    strategy.write_text(
+        "## Winning Aspiration\n\nExpand.[^1]\n\n[^1]: [DECLARED] `src.md`, page 1\n",
+        encoding="utf-8",
+    )
+    src = tmp_path / "src.md"
+    src.write_text("source", encoding="utf-8")
+    (tmp_path / "sources.json").write_text(
+        json.dumps({"files": [{"filename": "src.md", "source_tier": 1,
+                                "document_type": "strategic_doc", "domain": "example.com",
+                                "published_year": 2025}]}),
+        encoding="utf-8",
+    )
+
+    # Make strategy older than the source
+    old_ts = strategy.stat().st_mtime - 3600
+    os.utime(strategy, (old_ts, old_ts))
+
+    args = make_args(tmp_path)
+    logger = logging.getLogger("test_stage7_stale")
+    with caplog.at_level(logging.WARNING, logger="test_stage7_stale"):
+        result = stage_mod.stage_7_confidence(args, logger)
+
+    assert result is not None
+    assert any("older than newest source material" in r.message for r in caplog.records)
+
+
+# ── T4: Pass 1 fault tolerance + extract caching ──────────────────────────────
+
+
+def test_run_pass1_extract_skips_failed_chunks_and_continues(
+    tmp_path, monkeypatch, make_args, silent_logger
+):
+    chunks = [
+        [tmp_path / f"f{i}.md"] for i in range(1, 4)
+    ]
+    for chunk in chunks:
+        for p in chunk:
+            p.write_text("x", encoding="utf-8")
+
+    call_count = {"n": 0}
+
+    def fake_call_with_files(prompt, file_paths, *a, **kw):
+        call_count["n"] += 1
+        # Second chunk fails; others succeed
+        idx = int(file_paths[0].name[1])  # 1, 2, or 3
+        if idx == 2:
+            raise RuntimeError("simulated chunk failure")
+        return f"extract for {file_paths[0].name}"
+
+    monkeypatch.setattr(stage_mod, "call_claude_with_files", fake_call_with_files)
+
+    args = make_args(tmp_path)
+    extracts, warning = stage_mod._run_pass1_extract(
+        chunks, args, silent_logger,
+        extract_prompt="extract", extract_task="extract",
+        model="sonnet", effort="high", pass1_workers=2,
+        # 1 of 3 chunks fails = 33%; default threshold is 20% → would abort.
+        # Allow up to 50% so we can verify partial-success behaviour here.
+        failure_threshold=0.50,
+    )
+    assert len(extracts) == 2  # chunks 1 and 3 succeeded, 2 was lost
+    assert any("f1.md" in e for e in extracts)
+    assert any("f3.md" in e for e in extracts)
+    assert warning is not None
+    assert "Coverage warning" in warning
+    assert "1/3" in warning
+
+
+def test_run_pass1_extract_caches_to_disk_and_reuses(
+    tmp_path, monkeypatch, make_args, silent_logger
+):
+    chunks = [[tmp_path / "a.md"], [tmp_path / "b.md"]]
+    for chunk in chunks:
+        for p in chunk:
+            p.write_text("content " * 5, encoding="utf-8")
+
+    call_log = []
+
+    def fake_call_with_files(prompt, file_paths, *a, **kw):
+        call_log.append(file_paths[0].name)
+        return f"extracted {file_paths[0].name}"
+
+    monkeypatch.setattr(stage_mod, "call_claude_with_files", fake_call_with_files)
+
+    args = make_args(tmp_path)
+    e1, w1 = stage_mod._run_pass1_extract(
+        chunks, args, silent_logger,
+        extract_prompt="extract", extract_task="task1",
+        model="sonnet", effort="high", pass1_workers=1,
+    )
+    assert len(e1) == 2
+    assert w1 is None  # all chunks succeeded
+    assert len(call_log) == 2
+
+    # Second call should use the cache and not invoke call_claude_with_files
+    e2, w2 = stage_mod._run_pass1_extract(
+        chunks, args, silent_logger,
+        extract_prompt="extract", extract_task="task1",
+        model="sonnet", effort="high", pass1_workers=1,
+    )
+    assert e2 == e1
+    assert w2 is None
+    assert len(call_log) == 2  # unchanged
+
+
+def test_run_pass1_extract_invalidates_cache_on_chunk_change(
+    tmp_path, monkeypatch, make_args, silent_logger
+):
+    chunks_v1 = [[tmp_path / "a.md"]]
+    (tmp_path / "a.md").write_text("v1", encoding="utf-8")
+
+    monkeypatch.setattr(stage_mod, "call_claude_with_files",
+                        lambda prompt, fp, *a, **kw: f"e:{fp[0].read_text()}")
+    args = make_args(tmp_path)
+    stage_mod._run_pass1_extract(
+        chunks_v1, args, silent_logger,
+        extract_prompt="x", extract_task="taskX",
+        model="sonnet", effort="high", pass1_workers=1,
+    )
+
+    # Change content (size changes → fingerprint changes → cache invalidated)
+    (tmp_path / "a.md").write_text("v2 longer", encoding="utf-8")
+    out, _w = stage_mod._run_pass1_extract(
+        chunks_v1, args, silent_logger,
+        extract_prompt="x", extract_task="taskX",
+        model="sonnet", effort="high", pass1_workers=1,
+    )
+    assert out == ["e:v2 longer"]
+
+
+def test_run_pass1_extract_returns_empty_when_all_chunks_fail(
+    tmp_path, monkeypatch, make_args, silent_logger
+):
+    chunks = [[tmp_path / "a.md"], [tmp_path / "b.md"]]
+    for chunk in chunks:
+        for p in chunk:
+            p.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(stage_mod, "call_claude_with_files",
+                        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    args = make_args(tmp_path)
+    out, warning = stage_mod._run_pass1_extract(
+        chunks, args, silent_logger,
+        extract_prompt="x", extract_task="taskZ",
+        model="sonnet", effort="high", pass1_workers=2,
+    )
+    assert out == []
+    # When the failure rate exceeds the threshold the pass aborts cleanly
+    # and the warning is suppressed (we'd rather fail than synthesize from nothing).
+    assert warning is None
+
+
+# ── T5: Markdown splitter for oversized files ────────────────────────────────
+
+
+def test_split_markdown_text_uses_heading_boundaries():
+    text = (
+        "# Section A\n\n" + ("a" * 200) + "\n\n"
+        "# Section B\n\n" + ("b" * 200) + "\n\n"
+        "# Section C\n\n" + ("c" * 200) + "\n"
+    )
+    parts = core_mod._split_markdown_text(text, max_chars=300)
+    # Each section is ~210-220 chars, max_chars=300 → expect 3 separate parts
+    assert len(parts) >= 2
+    # Heading boundaries preserved
+    assert any(p.startswith("# Section A") for p in parts)
+    assert any(p.startswith("# Section B") or p.startswith("# Section C") for p in parts)
+
+
+def test_split_markdown_text_returns_single_when_below_limit():
+    text = "# Tiny\n\nshort body\n"
+    assert core_mod._split_markdown_text(text, max_chars=10_000) == [text]
+
+
+def test_split_large_markdown_files_writes_split_files(tmp_path):
+    big = tmp_path / "big.md"
+    big.write_text(
+        "# A\n\n" + ("a" * 500) + "\n\n# B\n\n" + ("b" * 500) + "\n",
+        encoding="utf-8",
+    )
+    small = tmp_path / "small.md"
+    small.write_text("# tiny\n", encoding="utf-8")
+    split_dir = tmp_path / "_splits"
+
+    out, alias_map = core_mod.split_large_markdown_files([big, small], max_chars=600, split_dir=split_dir)
+
+    # small.md returned as-is, big.md replaced by split parts
+    assert small in out
+    assert big not in out
+    parts = [p for p in out if p.parent == split_dir]
+    assert len(parts) >= 2
+    assert all(p.exists() for p in parts)
+    # Alias map maps every split basename to the original basename.
+    for part in parts:
+        assert alias_map[part.name] == "big.md"
+    # And the persisted alias file is written next to the splits.
+    assert (split_dir / "_split_aliases.json").exists()
+    # Each split file has a "Source: ..." header comment naming the original.
+    sample = parts[0].read_text(encoding="utf-8")
+    assert "Source: big.md" in sample
+
+
+def test_split_large_markdown_files_keeps_small_file(tmp_path):
+    p = tmp_path / "ok.md"
+    p.write_text("hello", encoding="utf-8")
+    split_dir = tmp_path / "_splits"
+    out, alias_map = core_mod.split_large_markdown_files([p], max_chars=10_000, split_dir=split_dir)
+    assert out == [p]
+    assert alias_map == {}
+
+
+def test_chunk_fingerprint_changes_when_file_size_changes(tmp_path):
+    f = tmp_path / "x.md"
+    f.write_text("a", encoding="utf-8")
+    fp1 = core_mod.chunk_fingerprint([[f]])
+    f.write_text("aaaa", encoding="utf-8")
+    fp2 = core_mod.chunk_fingerprint([[f]])
+    assert fp1 != fp2
+
+
+def test_chunk_fingerprint_changes_when_content_changes_at_same_size(tmp_path):
+    """Regression: fingerprint must catch byte-level changes even when size is unchanged."""
+    f = tmp_path / "x.md"
+    f.write_text("aaaa", encoding="utf-8")
+    fp1 = core_mod.chunk_fingerprint([[f]])
+    f.write_text("bbbb", encoding="utf-8")
+    fp2 = core_mod.chunk_fingerprint([[f]])
+    assert fp1 != fp2
+
+
+def test_chunk_fingerprint_changes_when_extra_changes(tmp_path):
+    """Regression: prompt/model/effort changes must invalidate the cache."""
+    f = tmp_path / "x.md"
+    f.write_text("stable", encoding="utf-8")
+    fp1 = core_mod.chunk_fingerprint([[f]], extra="prompt_v1|model=sonnet|effort=high")
+    fp2 = core_mod.chunk_fingerprint([[f]], extra="prompt_v2|model=sonnet|effort=high")
+    fp3 = core_mod.chunk_fingerprint([[f]], extra="prompt_v1|model=opus|effort=high")
+    assert fp1 != fp2
+    assert fp1 != fp3
+    assert fp2 != fp3
+
+
+def test_rewrite_split_filenames_resolves_via_alias_map():
+    """[SRC: foo__partNN.md, …] → [SRC: foo.md, …] via the explicit alias map."""
+    alias_map = {"report__part01.md": "report.md", "report__part02.md": "report.md"}
+    text = (
+        "Some claim [SRC: report__part01.md, стр. 3, DIRECT]. "
+        "Another claim [SRC: report__part02.md, стр. 7, INDIRECT]."
+    )
+    out = core_mod.rewrite_split_filenames(text, alias_map)
+    assert "report__part01.md" not in out
+    assert "report__part02.md" not in out
+    assert "report.md, стр. 3" in out
+    assert "report.md, стр. 7" in out
+
+
+def test_rewrite_split_filenames_falls_back_to_stem_without_alias():
+    """Even without an alias entry, the regex strips the __partNN suffix."""
+    text = "Claim [SRC: foo__part03.md, стр. 1, DECLARED]."
+    out = core_mod.rewrite_split_filenames(text, alias_map={})
+    assert "foo__part03.md" not in out
+    assert "foo.md, стр. 1" in out
+
+
+def test_split_markdown_by_lines_hard_slices_long_lines():
+    """Regression: a single line longer than max_chars must be hard-sliced, not passed through."""
+    long_line = "x" * 5000
+    parts = core_mod._split_markdown_by_lines(long_line, max_chars=1000)
+    assert all(len(p) <= 1000 for p in parts)
+    # Hard-sliced output must reconstitute to the original.
+    assert "".join(parts) == long_line
+
+
+# ── T6: Stage-specific corpus rules ──────────────────────────────────────────
+
+
+def test_collect_materials_excludes_analytics_when_requested(tmp_path):
+    (tmp_path / "Analytics").mkdir()
+    (tmp_path / "Analytics" / "Facts and Figures.md").write_text("facts", encoding="utf-8")
+    (tmp_path / "source.md").write_text("source", encoding="utf-8")
+
+    excluded = core_mod.collect_materials(tmp_path, exclude_dirs={"Analytics"})
+    names = [p.name for p in excluded]
+    assert "Facts and Figures.md" not in names
+    assert "source.md" in names
+
+
+def test_collect_materials_includes_analytics_by_default(tmp_path):
+    (tmp_path / "Analytics").mkdir()
+    (tmp_path / "Analytics" / "Facts and Figures.md").write_text("facts", encoding="utf-8")
+    (tmp_path / "source.md").write_text("source", encoding="utf-8")
+
+    files = core_mod.collect_materials(tmp_path)
+    names = [p.name for p in files]
+    assert "Facts and Figures.md" in names
+    assert "source.md" in names
+
+
+# ── Prompt-template integrity ────────────────────────────────────────────────
+# Regression: every real prompt template under prompts/ must format cleanly with
+# its call-site keyword arguments. The previous bug was that Stage 6 had literal
+# {segment} / {role} / {core business} / {Short name…} braces which made
+# ``template.format(...)`` raise KeyError at runtime — but no test exercised the
+# real templates, so it slipped through. Any future literal-brace placeholder in
+# a prompt file will now fail this test instead of breaking the pipeline.
+
+# (template_name, required_keys) — must match what the corresponding stages.py
+# call site passes to template.format(...). Keep in sync if a stage prompt is
+# refactored to take new variables.
+_PROMPT_FORMAT_CONTRACTS = [
+    ("research_classify_document", None),
+    ("research_discover_ir", None),
+    (
+        "stage_1_scan_and_queries",
+        {
+            "company", "parent_company", "context", "summaries",
+            "search_mode_instruction", "jurisdiction",
+            "claude_jurisdiction_block", "ddg_jurisdiction_block",
+            "language_instruction",
+        },
+    ),
+    ("stage_2_web_research_claude", None),
+    ("stage_2_web_research_ddg", None),
+    ("stage_3_org_structure", None),
+    ("stage_4_people_profiles", None),
+    ("stage_5_facts_figures", None),
+    (
+        "stage_6_strategy_generation",
+        {"company", "parent_company", "context", "language_instruction"},
+    ),
+]
+
+
+# ── run_args.json persistence (reproducibility) ─────────────────────────────
+
+
+def test_write_run_args_captures_context_and_all_user_facing_fields(tmp_path, make_args):
+    args = make_args(tmp_path, company="Точка Банк")
+    args.context = (
+        "Цифровой банк для МСБ. Исключить: Точка роста, Точка кипения, точка продаж."
+    )
+    args.parent_company = "Финансовая группа Открытие"
+    args.language = "ru"
+    args.quality = "high"
+    args.enable_stage_4 = True
+
+    core_mod.write_run_args(args, args.processing_dir)
+    payload = json.loads((args.processing_dir / "run_args.json").read_text(encoding="utf-8"))
+
+    # The whole point of this artifact: --context must be captured.
+    assert payload["context"] == args.context
+    assert payload["company"] == "Точка Банк"
+    assert payload["parent_company"] == "Финансовая группа Открытие"
+    assert payload["language"] == "ru"
+    assert payload["quality"] == "high"
+    assert payload["enable_stage_4"] is True
+    assert "timestamp_utc" in payload
+    # Path objects must serialize to strings (JSON-safe).
+    assert isinstance(payload["workdir"], str)
+
+
+def test_write_run_args_excludes_internal_fields(tmp_path, make_args):
+    """Operational/internal fields should NOT leak into the reproducibility record."""
+    args = make_args(tmp_path)
+    args._warn_optimal_claude = True  # internal flag set by parse_args
+    args.debug = True
+
+    core_mod.write_run_args(args, args.processing_dir)
+    payload = json.loads((args.processing_dir / "run_args.json").read_text(encoding="utf-8"))
+
+    assert "_warn_optimal_claude" not in payload
+    assert "debug" not in payload
+    assert "processing_dir" not in payload  # derived from workdir
+
+
+def test_write_run_args_overwrites_on_each_run(tmp_path, make_args):
+    """Re-running against the same workdir replaces the file with the latest invocation."""
+    args = make_args(tmp_path)
+    args.context = "first run"
+    core_mod.write_run_args(args, args.processing_dir)
+
+    args.context = "second run with different scope"
+    core_mod.write_run_args(args, args.processing_dir)
+
+    payload = json.loads((args.processing_dir / "run_args.json").read_text(encoding="utf-8"))
+    assert payload["context"] == "second run with different scope"
+
+
+# ── Truncated-citation resolver (LLM "..." abbreviation fix) ────────────────
+
+
+def test_resolve_truncated_citations_substitutes_unique_prefix_match(tmp_path):
+    """Real-world Точка Банк failure: Stage 5 synthesis cited
+    ``01_T1_...Финансовые результаты...md`` — abbreviated. Resolver matches the
+    leading ``01_T1_`` against the actual long basename and substitutes."""
+    long_name = (
+        "01_T1_claude_research_Финансовые результаты и ключевые показатели "
+        "Точка Банк 2023-.md"
+    )
+    materials = [tmp_path / long_name]
+    materials[0].write_text("data", encoding="utf-8")
+
+    text = (
+        "Some claim [^1].\n\n"
+        f"[^1]: `01_T1_...Финансовые результаты...md`, стр. 5 — описание\n"
+    )
+    out, n = stage_mod._resolve_truncated_citations(text, materials)
+    assert n == 1
+    assert long_name in out
+    assert "01_T1_..." not in out
+
+
+def test_resolve_truncated_citations_handles_multiple_substitutions_in_one_doc(
+    tmp_path,
+):
+    """A real Stage 5 dump has 10 abbreviated citations across many footnotes —
+    resolver must rewrite all of them, not just the first match."""
+    f1 = tmp_path / "01_T1_claude_research_Финансовые результаты Точка Банк.md"
+    f2 = tmp_path / "02_T2_claude_research_Стратегия и планы развития Точка Банк.md"
+    f3 = tmp_path / "03_T3_claude_research_Организационная структура Точка Банк.md"
+    for path in (f1, f2, f3):
+        path.write_text("data", encoding="utf-8")
+
+    text = (
+        "Claim A [^1]. Claim B [^2]. Claim C [^3].\n\n"
+        "[^1]: `01_T1_...Финансовые результаты...md`, стр. 1\n"
+        "[^2]: `02_T2_...Стратегия и планы...md`, стр. 2\n"
+        "[^3]: `03_T3_...Организационная структура...md`, стр. 3\n"
+    )
+    out, n = stage_mod._resolve_truncated_citations(text, [f1, f2, f3])
+    assert n == 3
+    assert f1.name in out
+    assert f2.name in out
+    assert f3.name in out
+
+
+def test_resolve_truncated_citations_leaves_ambiguous_prefix_alone(tmp_path):
+    """If the leading prefix matches 2+ files, the resolver must NOT guess —
+    let the validator + LLM-repair handle it."""
+    f1 = tmp_path / "01_T1_first.md"
+    f2 = tmp_path / "01_T1_second.md"
+    for path in (f1, f2):
+        path.write_text("data", encoding="utf-8")
+
+    text = "Claim [^1].\n\n[^1]: `01_T1_...something...md`, стр. 5\n"
+    out, n = stage_mod._resolve_truncated_citations(text, [f1, f2])
+    assert n == 0
+    assert "01_T1_..." in out  # untouched
+
+
+def test_resolve_truncated_citations_leaves_no_match_alone(tmp_path):
+    """If no material matches the prefix, leave the citation as-is so the
+    validator surfaces it as a real broken reference."""
+    materials = [tmp_path / "real_file.md"]
+    materials[0].write_text("data", encoding="utf-8")
+
+    text = "Claim [^1].\n\n[^1]: `99_TX_...nonexistent...md`, стр. 5\n"
+    out, n = stage_mod._resolve_truncated_citations(text, materials)
+    assert n == 0
+    assert "99_TX_..." in out
+
+
+def test_resolve_truncated_citations_ignores_non_truncated_filenames(tmp_path):
+    """Already-correct filenames must be pass-through (no spurious rewrites)."""
+    f = tmp_path / "01_T1_Точка_full.md"
+    f.write_text("data", encoding="utf-8")
+
+    text = "Claim [^1].\n\n[^1]: `01_T1_Точка_full.md`, стр. 5\n"
+    out, n = stage_mod._resolve_truncated_citations(text, [f])
+    assert n == 0
+    assert out == text
+
+
+def test_resolve_truncated_citations_skips_too_short_prefix(tmp_path):
+    """A short prefix (<5 chars) is too generic to be uniquely identifying.
+    Refuse to guess — better to fail validation than silently substitute the
+    wrong file. The threshold has to clear bare numeric/separator prefixes
+    like "01_" (3 chars) and "01_T" (4 chars) which could match many files
+    in a future corpus reorganisation."""
+    f1 = tmp_path / "01_T1_real.md"
+    f2 = tmp_path / "01_T_other.md"
+    for path in (f1, f2):
+        path.write_text("data", encoding="utf-8")
+
+    # 2-char prefix — definitely too generic.
+    out, n = stage_mod._resolve_truncated_citations(
+        "Claim [^1].\n\n[^1]: `01...real.md`, стр. 5\n", [f1, f2],
+    )
+    assert n == 0
+    assert "01..." in out
+
+    # 3-char prefix "01_" — also rejected by the new threshold (≥5).
+    out, n = stage_mod._resolve_truncated_citations(
+        "Claim [^1].\n\n[^1]: `01_...real.md`, стр. 5\n", [f1],
+    )
+    assert n == 0
+    assert "01_..." in out
+
+    # 4-char prefix "01_T" — still rejected (could match 01_T1_, 01_T2_, etc).
+    out, n = stage_mod._resolve_truncated_citations(
+        "Claim [^1].\n\n[^1]: `01_T...real.md`, стр. 5\n", [f1, f2],
+    )
+    assert n == 0
+    assert "01_T..." in out
+
+    # 5-char prefix "01_T1" — accepted (unique identifier under Stage 2 naming).
+    out, n = stage_mod._resolve_truncated_citations(
+        "Claim [^1].\n\n[^1]: `01_T1...real.md`, стр. 5\n", [f1],
+    )
+    assert n == 1
+    assert "01_T1_real.md" in out
+
+
+def test_resolve_truncated_citations_returns_zero_on_empty_inputs():
+    """No materials, or no '...' anywhere → fast-path returns input unchanged."""
+    text = "Plain markdown, `valid.md` reference, no abbreviations."
+    out, n = stage_mod._resolve_truncated_citations(text, [])
+    assert n == 0
+    assert out == text
+
+
+# ── Failed-draft persistence on citation validation failure ────────────────
+
+
+def test_repair_citation_artifact_resolver_runs_on_repaired_draft_too(
+    tmp_path, monkeypatch, make_args, silent_logger,
+):
+    """Regression: when the LLM repair attempt itself returns abbreviated
+    filenames (despite the prompt rule), the deterministic resolver must run
+    again on the repaired draft before re-validation. Otherwise we'd waste a
+    call and still fail Stage 5."""
+    import stages as stage_mod
+
+    args = make_args(tmp_path)
+    long_name = "01_T1_claude_research_Финансовые результаты Точка Банк.md"
+    materials = [tmp_path / long_name]
+    materials[0].write_text("data", encoding="utf-8")
+
+    # Initial draft has a NON-abbreviated but unknown filename → resolver
+    # can't help on the initial pass, repair attempt is triggered.
+    initial_draft = (
+        "Claim [^1].\n\n## Sources\n[^1]: `wrong.md`, стр. 5 — описание\n"
+    )
+
+    # Repair Claude returns an abbreviated filename — the resolver MUST
+    # rewrite it before the second validation runs.
+    def fake_repair(prompt, files, *a, **kw):
+        return (
+            "Claim [^1].\n\n## Sources\n"
+            "[^1]: `01_T1_...Финансовые результаты...md`, стр. 5 — описание\n"
+        )
+
+    monkeypatch.setattr(stage_mod, "call_claude_with_files", fake_repair)
+    monkeypatch.setattr(stage_mod, "_postprocess_citations", lambda text, *a, **kw: text)
+
+    # Use the real validator so we exercise the full path — only "wrong.md"
+    # and "01_T1_...Финансовые...md" are unknown; substituting in the resolver
+    # makes the repaired draft validate.
+    result, ok, issues = stage_mod._repair_citation_artifact(
+        initial_draft, args=args, logger=silent_logger, materials=materials,
+    )
+
+    # The resolver-on-repaired-draft is the only way this passes — without it,
+    # the repaired draft would still cite the abbreviated form and fail validation.
+    assert ok is True, f"Expected success, got issues: {issues}"
+    assert long_name in result
+    assert "01_T1_..." not in result
+
+
+def test_repair_citation_artifact_dumps_initial_draft_on_unrepairable_failure(
+    tmp_path, make_args, silent_logger,
+):
+    """When validation fails AND the issues are not repairable, the initial draft
+    should be saved to ``_processing/<label>_initial_draft.md`` so a human can
+    see what synthesis produced and what was wrong."""
+    args = make_args(tmp_path)
+    materials = [tmp_path / "src.md"]
+    materials[0].write_text("source content", encoding="utf-8")
+
+    # An artifact with NO footnotes at all is now treated as repairable, so use a
+    # genuinely unrepairable case instead: orphan reference with no Sources section
+    # but at least one well-formed footnote so the path takes the "validate fails,
+    # not repairable, dump initial, return early" branch.
+    draft = """# Note
+Body text without any factual citations.
+"""
+
+    # Mock the validator to return a non-repairable issue list deterministically.
+    import stages as stage_mod
+    orig_validate = stage_mod.validate_citation_artifact
+
+    def fake_validate(text, **kwargs):
+        return False, ["draft is too short"]  # not in the repairable patterns
+
+    stage_mod.validate_citation_artifact = fake_validate
+    try:
+        result, ok, issues = stage_mod._repair_citation_artifact(
+            draft, args=args, logger=silent_logger, materials=materials,
+            failure_dump_label="stage_5_facts",
+        )
+    finally:
+        stage_mod.validate_citation_artifact = orig_validate
+
+    assert ok is False
+    dump = args.processing_dir / "stage_5_facts_initial_draft.md"
+    assert dump.exists()
+    content = dump.read_text(encoding="utf-8")
+    assert "Citation validation failed" in content
+    assert "draft is too short" in content
+    assert "# Note" in content  # original body preserved
+    # No repair attempt → no repaired_draft file.
+    assert not (args.processing_dir / "stage_5_facts_repaired_draft.md").exists()
+
+
+def test_repair_citation_artifact_dumps_both_drafts_when_repair_attempted_but_fails(
+    tmp_path, monkeypatch, make_args, silent_logger,
+):
+    """When initial validation fails AND repair was attempted AND repair output
+    still doesn't validate, both drafts should be persisted so a human can
+    diff them and understand what the repair did (or didn't) change."""
+    import stages as stage_mod
+
+    args = make_args(tmp_path)
+    materials = [tmp_path / "src.md"]
+    materials[0].write_text("source", encoding="utf-8")
+
+    initial_draft = "# Note\n\nClaim without citation [^1]\n\n## Sources\n[^1]: missing-file.md\n"
+
+    # First validate call (on initial draft) fails with a repairable pattern;
+    # second call (on repaired output) also fails — exactly the Stage 5 failure
+    # mode we just hit on Точка Банк.
+    call_count = {"n": 0}
+
+    def fake_validate(text, **kwargs):
+        call_count["n"] += 1
+        return False, ["unknown markdown filename: missing-file.md"]
+
+    def fake_call_with_files(prompt, files, *a, **kw):
+        return "# Note\n\nClaim [^1]\n\n## Sources\n[^1]: still-broken.md\n"
+
+    monkeypatch.setattr(stage_mod, "validate_citation_artifact", fake_validate)
+    monkeypatch.setattr(stage_mod, "call_claude_with_files", fake_call_with_files)
+    monkeypatch.setattr(
+        stage_mod, "_postprocess_citations", lambda text, *a, **kw: text,
+    )
+
+    result, ok, issues = stage_mod._repair_citation_artifact(
+        initial_draft, args=args, logger=silent_logger, materials=materials,
+        failure_dump_label="stage_5_facts",
+    )
+
+    assert ok is False
+    assert call_count["n"] == 2  # initial + repaired both validated
+
+    initial_path = args.processing_dir / "stage_5_facts_initial_draft.md"
+    repaired_path = args.processing_dir / "stage_5_facts_repaired_draft.md"
+    assert initial_path.exists()
+    assert repaired_path.exists()
+
+    initial_content = initial_path.read_text(encoding="utf-8")
+    repaired_content = repaired_path.read_text(encoding="utf-8")
+    # Initial dump preserves the original draft body.
+    assert "missing-file.md" in initial_content
+    # Repaired dump preserves what the repair attempt actually returned.
+    assert "still-broken.md" in repaired_content
+    # Both have the diagnostic header listing issues.
+    assert "Citation validation failed" in initial_content
+    assert "Citation validation failed" in repaired_content
+
+
+def test_repair_citation_artifact_no_dump_on_success(
+    tmp_path, monkeypatch, make_args, silent_logger,
+):
+    """Happy path: when validation passes on the initial draft, no diagnostic
+    files should be written — the dump is purely a failure-mode artifact."""
+    import stages as stage_mod
+    args = make_args(tmp_path)
+    materials = [tmp_path / "src.md"]
+    materials[0].write_text("ok", encoding="utf-8")
+
+    monkeypatch.setattr(stage_mod, "validate_citation_artifact", lambda text, **kw: (True, []))
+
+    result, ok, issues = stage_mod._repair_citation_artifact(
+        "valid draft", args=args, logger=silent_logger, materials=materials,
+        failure_dump_label="stage_5_facts",
+    )
+    assert ok is True
+    assert not (args.processing_dir / "stage_5_facts_initial_draft.md").exists()
+    assert not (args.processing_dir / "stage_5_facts_repaired_draft.md").exists()
+
+
+@pytest.mark.parametrize("template_name,required_keys", _PROMPT_FORMAT_CONTRACTS)
+def test_prompt_template_formats_without_keyerror(template_name, required_keys):
+    """Every real prompt under prompts/ must str.format() without raising.
+
+    For templates with declared call-site contracts (Stage 1 and Stage 6), we also
+    assert that *only* the declared placeholders exist — any literal `{foo}` that
+    isn't in the contract is treated as the same bug class as the original issue.
+    """
+    import re
+    template_path = Path(__file__).parent.parent / "prompts" / f"{template_name}.md"
+    text = template_path.read_text(encoding="utf-8")
+    placeholders = {m.group(1) for m in re.finditer(r"\{([^{}]*)\}", text)}
+
+    if required_keys is not None:
+        unknown = placeholders - required_keys
+        assert not unknown, (
+            f"{template_name}.md contains unknown placeholders {unknown}; "
+            f"either add them to the call site or escape as {{{{name}}}}."
+        )
+
+    # Even for templates we don't pin a contract on, format with empty strings
+    # for every placeholder we found — this catches stray literal braces from
+    # examples like '{segment}' or '{Short name of the dilemma}'.
+    test_vars = {p: "" for p in placeholders}
+    try:
+        text.format(**test_vars)
+    except (KeyError, IndexError, ValueError) as e:
+        pytest.fail(
+            f"{template_name}.md failed to format: {type(e).__name__}: {e}. "
+            f"Likely a literal `{{...}}` example needs escaping as `{{{{...}}}}` "
+            f"or replacing with `<...>`."
+        )

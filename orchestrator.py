@@ -34,10 +34,13 @@ from core_support import (
     _RESET,
     collect_materials,
     _detect_pdf_converter,
+    clear_completed_from_stage,
     convert_documents,
     find_convertible_files,
     get_completed_stages,
     save_completed_stage,
+    update_run_manifest,
+    write_run_args,
     validate_stage_1_output,
     validate_stage_4_profile,
     validate_stage_4_selection,
@@ -444,6 +447,13 @@ def main() -> None:
         )
     logger.info("=" * 60)
 
+    # Persist resolved invocation for reproducibility (captures --context and every
+    # other CLI flag, which the banner above does not log in full).
+    try:
+        write_run_args(args, args.processing_dir)
+    except OSError as e:
+        logger.warning(f"Could not write run_args.json: {e}")
+
     # Find prompts directory
     script_dir = Path(__file__).parent
     prompts_dir = script_dir / "prompts"
@@ -453,8 +463,12 @@ def main() -> None:
     rule_packs_dir = script_dir / "rule_packs"
     glossary_path = prompts_dir / "_glossary_authorities.md"
 
-    completed = get_completed_stages(args.processing_dir)
     from_stage = args.from_stage
+    if from_stage > 0:
+        # --from-stage N must force rerun of stage N and later, even if a previous run
+        # already marked them completed. Drop those markers before reading them back.
+        clear_completed_from_stage(from_stage, args.processing_dir)
+    completed = get_completed_stages(args.processing_dir)
     t_total = time.time()
 
     # Stage 0 / pre-stage
@@ -479,6 +493,7 @@ def main() -> None:
         queries = stage_1_scan_and_queries(args, logger, prompts_dir)
         if queries is not None:
             save_completed_stage(1, args.processing_dir)
+            update_run_manifest(1, args, args.processing_dir)
         else:
             logger.error("Stage 1 failed")
             sys.exit(1)
@@ -507,6 +522,7 @@ def main() -> None:
             result = stage_2_ddg_search(queries, args, logger, prompts_dir)
         if result is not None:
             save_completed_stage(2, args.processing_dir)
+            update_run_manifest(2, args, args.processing_dir)
         else:
             logger.error("Stage 2 failed")
             sys.exit(1)
@@ -528,6 +544,7 @@ def main() -> None:
                 glossary_path=glossary_path,
             )
             save_completed_stage(3, args.processing_dir)
+            update_run_manifest(3, args, args.processing_dir)
         else:
             logger.error("Stage 3 failed")
             sys.exit(1)
@@ -541,6 +558,7 @@ def main() -> None:
         result = stage_4_people_profiles(args, logger, prompts_dir)
         if result is not None:
             save_completed_stage(4, args.processing_dir)
+            update_run_manifest(4, args, args.processing_dir)
         else:
             logger.error("Stage 4 failed")
             sys.exit(1)
@@ -565,6 +583,7 @@ def main() -> None:
                     glossary_path=glossary_path,
                 )
             save_completed_stage(5, args.processing_dir)
+            update_run_manifest(5, args, args.processing_dir)
         else:
             logger.error("Stage 5 failed")
             sys.exit(1)
@@ -586,6 +605,7 @@ def main() -> None:
                 glossary_path=glossary_path,
             )
             save_completed_stage(6, args.processing_dir)
+            update_run_manifest(6, args, args.processing_dir)
         else:
             logger.error("Stage 6 failed")
             sys.exit(1)

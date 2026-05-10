@@ -3,6 +3,7 @@
 Stage implementations for Strategy Research CoPilot 2.0.
 """
 
+import hashlib
 import json
 import logging
 import re
@@ -27,14 +28,19 @@ from core_support import (
     DIR_PEOPLE,
     MAX_CONTEXT_CHARS,
     _build_search_mode_instruction,
+    _build_jurisdiction_blocks,
+    _detect_jurisdiction,
     _detect_pdf_converter,
     _qp,
     browser_headers,
     call_claude,
     call_claude_with_files,
     chunk_file_list,
+    chunk_fingerprint,
     chunk_text_blocks,
     collect_materials,
+    split_large_markdown_files,
+    rewrite_split_filenames,
     context_block,
     _extract_domain,
     _is_md_content_valid,
@@ -317,11 +323,28 @@ def _r0_ddg_search_urls(
     logger: logging.Logger,
     *,
     validate_urls: bool = False,
+    require_company_match: str | None = None,
 ) -> list[dict]:
-    """Run DDG searches and return only direct document URLs (PDF / docspreview)."""
+    """Run DDG searches and return only direct document URLs (PDF / docspreview).
+
+    When ``require_company_match`` is set (the company name), each candidate
+    result is also pre-filtered: title + body + decoded URL must mention the
+    company (full name, a distinctive token, or its Latin transliteration).
+    Applied by callers that issue *unconstrained* DDG queries — broad fallback
+    and market-specific aggregator search — because both can return wrong-company
+    PDFs that DDG ranked as "related" via loose semantics. NOT applied by the
+    known-host search (``site:<company's-own-IR-domain>``), where the domain
+    constraint is tight enough that a generic-titled PDF is presumed relevant
+    and pre-filtering would cause false negatives.
+
+    Pre-filtered results are dropped silently from the discovered list — they do
+    NOT count toward downstream "we have enough docs" thresholds, which is the
+    whole point of the pre-filter.
+    """
     if DDGS is None:
         return []
     discovered: list[dict] = []
+    rejected_pre_filter = 0
     seen_urls: set[str] = set()
     try:
         with DDGS(timeout=30) as ddgs:
@@ -335,13 +358,22 @@ def _r0_ddg_search_urls(
                     url = result.get("href", "") if isinstance(result, dict) else ""
                     if not url or url in seen_urls or not _r0_is_direct_document_url(url):
                         continue
+                    title = result.get("title", "") if isinstance(result, dict) else ""
+                    body = result.get("body", "") if isinstance(result, dict) else ""
+                    text = " ".join(part for part in (title, body, unquote(url)) if part)
+                    if require_company_match is not None and not _r0_candidate_mentions_company(
+                        text, require_company_match
+                    ):
+                        seen_urls.add(url)  # don't reconsider on later queries
+                        rejected_pre_filter += 1
+                        logger.debug(
+                            f"  R0 DDG pre-filter rejected (no company mention): {url}"
+                        )
+                        continue
                     if validate_urls and requests is not None and not _r0_validate_url(url, logger):
                         logger.debug(f"  R0 DDG rejected non-downloadable URL: {url}")
                         continue
                     seen_urls.add(url)
-                    title = result.get("title", "") if isinstance(result, dict) else ""
-                    body = result.get("body", "") if isinstance(result, dict) else ""
-                    text = " ".join(part for part in (title, body, unquote(url)) if part)
                     filename = _r0_direct_document_filename(
                         url,
                         fallback=sanitize_filename(title or "", max_len=80, fallback="document") or "document",
@@ -353,9 +385,17 @@ def _r0_ddg_search_urls(
                         "description": (title or body or "Discovered via DDG search").strip(),
                     })
                     if len(discovered) >= 6:
+                        if rejected_pre_filter:
+                            logger.info(
+                                f"  R0 DDG pre-filter: dropped {rejected_pre_filter} unrelated candidate(s)"
+                            )
                         return discovered
     except Exception as e:
         logger.debug(f"  R0 DDG unavailable: {e!r}")
+    if rejected_pre_filter:
+        logger.info(
+            f"  R0 DDG pre-filter: dropped {rejected_pre_filter} unrelated candidate(s)"
+        )
     return discovered
 
 
@@ -469,7 +509,15 @@ def _r0_market_specific_search(
     if not queries:
         return []
     max_results = max(getattr(args, "search_results_per_query", 5), 5)
-    docs = _r0_ddg_search_urls(queries, max_results, logger, validate_urls=True)
+    # Market-specific aggregators (e-disclosure.ru, q4cdn, sec.gov) host filings for
+    # many companies. A `site:e-disclosure.ru "Acme" pdf` DDG query can still return
+    # unrelated companies' filings if DDG's relevance ranking is loose. Same pre-filter
+    # rationale as the broad fallback applies — only known-host (the company's *own*
+    # IR domain) is targeted enough to skip the check.
+    docs = _r0_ddg_search_urls(
+        queries, max_results, logger, validate_urls=True,
+        require_company_match=company,
+    )
     if docs:
         logger.info(f"  R0 market-specific: found {len(docs)} document(s)")
     return docs
@@ -639,7 +687,14 @@ def _r0_search_fallback_documents(company: str, args: Namespace, logger: logging
             f'site:ir.{site_token}.com/docspreview {company} pdf',
         ])
     max_results = max(getattr(args, "search_results_per_query", 5), 5)
-    return _r0_ddg_search_urls(queries, max_results, logger, validate_urls=True)
+    # Broad DDG fallback is the most failure-prone source: it ranks unrelated PDFs as
+    # 'related' for queries like '<company> annual report pdf'. Pre-filter results so
+    # candidates that don't mention the company on the snippet/URL never get
+    # downloaded and never count toward the documents-found threshold.
+    return _r0_ddg_search_urls(
+        queries, max_results, logger, validate_urls=True,
+        require_company_match=company,
+    )
 
 
 def stage_r0_discover_ir(
@@ -806,6 +861,51 @@ def stage_r0_discover_ir(
     if len(valid_documents) > 6:
         logger.warning(f"  R0: discovered {len(valid_documents)} documents, truncating to 6")
 
+    def _accept_pdf(pdf_path: Path, source_label: str) -> bool:
+        """Apply company-relevance check to an IR PDF candidate.
+
+        If irrelevant, quarantine the file under ``_processing/rejected_ir/`` with a
+        ``.reason.txt`` sidecar instead of deleting. The heuristic only scans the
+        first few pages and may have false-positives on parent/division reports,
+        legal-name variants, or files where the company name appears past the cover.
+        Manually placed files are *never* deleted: at worst they're moved to
+        quarantine, where the user can recover them and override.
+        """
+        if _quick_relevance_check(pdf_path, company, logger):
+            return True
+
+        logger.warning(
+            f"  R0: Rejected irrelevant IR document ({source_label}, "
+            f"company name not found in first pages): {pdf_path.name} — quarantined"
+        )
+        quarantine_dir = args.processing_dir / "rejected_ir"
+        try:
+            quarantine_dir.mkdir(parents=True, exist_ok=True)
+            target = quarantine_dir / pdf_path.name
+            counter = 1
+            # Avoid clobbering a same-named file from a previous rejected run.
+            while target.exists():
+                target = quarantine_dir / f"{pdf_path.stem}__{counter}{pdf_path.suffix}"
+                counter += 1
+            shutil.move(str(pdf_path), str(target))
+            reason_path = target.with_suffix(target.suffix + ".reason.txt")
+            reason_path.write_text(
+                (
+                    f"Rejected by R0 quick_relevance_check on {time.strftime('%Y-%m-%d %H:%M:%S')}.\n"
+                    f"Company: {company}\n"
+                    f"Source: {source_label}\n"
+                    f"Reason: Company name not found in the first pages (heuristic scans the cover/intro only).\n"
+                    f"\n"
+                    f"If this is a false positive (parent-company report, division, legal-name "
+                    f"variant, brand variant, or a doc where the company appears past page 3), "
+                    f"move the file back to its original location to bypass the heuristic.\n"
+                ),
+                encoding="utf-8",
+            )
+        except Exception as e:
+            logger.debug(f"  R0: Could not quarantine rejected file {pdf_path.name}: {e}")
+        return False
+
     for doc in valid_documents[:6]:
         if not isinstance(doc, dict):
             continue
@@ -823,16 +923,20 @@ def stage_r0_discover_ir(
         filename = _r0_direct_document_filename(url, fallback=filename)
         pdf_path = pdf_dir / filename
         if pdf_path.exists():
-            logger.info(f"  Already cached: {filename}")
-            downloaded.append(pdf_path)
+            if _accept_pdf(pdf_path, "cached"):
+                logger.info(f"  Already cached: {filename}")
+                downloaded.append(pdf_path)
             continue
         if filename in workdir_pdfs:
             shutil.copy2(workdir_pdfs[filename], pdf_path)
-            logger.info(f"  Reused from workdir: {filename}")
-            downloaded.append(pdf_path)
+            if _accept_pdf(pdf_path, "workdir-reuse"):
+                logger.info(f"  Reused from workdir: {filename}")
+                downloaded.append(pdf_path)
             continue
         result = download_pdf(url, pdf_path, logger)
         if result:
+            if not _accept_pdf(result, "fresh-download"):
+                continue
             downloaded.append(result)
             record_source(
                 args.workdir,
@@ -848,9 +952,11 @@ def stage_r0_discover_ir(
     if valid_documents and not downloaded:
         logger.warning("  R0: discovered candidate IR documents, but none were downloadable")
 
-    # Include any manually placed PDFs
+    # Include any manually placed PDFs (also subject to the relevance check)
     for p in sorted(pdf_dir.glob("*.pdf")):
-        if p not in downloaded:
+        if p in downloaded:
+            continue
+        if _accept_pdf(p, "manual-placement"):
             downloaded.append(p)
 
     # Log discovered IR materials
@@ -862,23 +968,168 @@ def stage_r0_discover_ir(
     return downloaded
 
 
-def _quick_relevance_check(pdf_path: Path, company_name: str, logger: logging.Logger) -> bool:
-    """Fast heuristic: extract text from the first page and check if company name is mentioned."""
+# Generic business-suffix tokens that should NOT be treated as distinctive markers
+# (otherwise, e.g., a "МТС Банк" PDF would pass the relevance check for "Точка Банк"
+# because they share the token "банк").
+_GENERIC_NAME_TOKENS = frozenset({
+    "банк", "банка", "банке", "банком", "холдинг", "групп", "группа", "группы",
+    "company", "corp", "corporation", "inc", "ltd", "limited", "llc", "plc",
+    "group", "holding", "holdings", "bank", "ао", "пао", "оао", "зао", "ооо",
+})
+
+
+# Basic Cyrillic→Latin transliteration so a distinctive Cyrillic token like
+# "точка" also matches Latin URLs/snippets ("tochka.com", "Tochka Bank").
+# Not a full GOST/ISO transliteration — just the common-case forms used in
+# Russian brand domains and English-language press.
+_RUS_TO_LAT = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "i", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+})
+
+
+_NAME_TOKEN_RE = re.compile(r"[a-zа-яё0-9]+", re.IGNORECASE)
+
+
+def _r0_distinctive_tokens(company: str) -> set[str]:
+    """Distinctive matchable tokens for a company name.
+
+    Drops generic suffixes (Bank/Group/ООО/etc.) and short tokens (<4 chars), then
+    adds a Cyrillic→Latin transliteration for each remaining Cyrillic token so we
+    can match Latin-script URLs and titles for Cyrillic-named companies (e.g.
+    "точка" → also "tochka" — needed because Точка Банк's domain is tochka.com).
+
+    Tokenisation uses a regex over alphanumerics so names with punctuation
+    ("Acme, Inc." → ["acme", "inc"], not ["acme,", "inc."]) yield clean tokens
+    that can actually match haystacks where the punctuation is absent.
+
+    If the name is *only* generic tokens (rare, e.g. just "Bank"), falls back to
+    every token of length ≥ 3 — better than rejecting everything.
+    """
+    name_lower = company.lower().strip()
+    if not name_lower:
+        return set()
+    tokens = _NAME_TOKEN_RE.findall(name_lower)
+    distinctive = [t for t in tokens if len(t) >= 4 and t not in _GENERIC_NAME_TOKENS]
+    if not distinctive:
+        # Pure generic-token name: fall back to anything ≥3 chars so we don't reject
+        # everything outright (the post-download check is the safety net here).
+        distinctive = [t for t in tokens if len(t) >= 3]
+    out: set[str] = set()
+    for token in distinctive:
+        out.add(token)
+        if any("а" <= ch <= "я" or ch == "ё" for ch in token):
+            translit = token.translate(_RUS_TO_LAT)
+            if translit and translit != token:
+                out.add(translit)
+    return out
+
+
+def _r0_candidate_mentions_company(text: str, company: str) -> bool:
+    """Cheap pre-download relevance check on a DDG result snippet.
+
+    Returns True if any of these match against a lowercased ``text`` blob (built
+    from title + body + decoded URL by the caller):
+
+      - the full normalised company name appears verbatim (strongest signal), OR
+      - any distinctive Cyrillic token (e.g. "точка"), OR
+      - any transliterated Latin form of those tokens (e.g. "tochka").
+
+    This is intentionally lenient: the goal is to filter the obvious garbage that
+    DDG returns for queries like ``"Точка Банк" annual report pdf`` (it ranks
+    unrelated MTS / Ren-Credit / Avtodom presentations as "related"). False
+    positives are caught by the post-download ``_quick_relevance_check`` that
+    actually parses the PDF cover.
+
+    If the company name is purely generic ("Bank"), we fall back to requiring the
+    generic token itself in the haystack — slightly conservative, but still much
+    better than blindly downloading every "annual report" PDF DDG returns. The
+    post-download check is the deeper safety net.
+    """
+    if not company.strip():
+        return True
+    if not text:
+        return False
+    haystack = text.lower()
+    if company.strip().lower() in haystack:
+        return True
+    distinctive = _r0_distinctive_tokens(company)
+    if not distinctive:
+        return True
+    return any(token in haystack for token in distinctive)
+
+
+def _quick_relevance_check(
+    pdf_path: Path,
+    company_name: str,
+    logger: logging.Logger,
+    pages_to_scan: int = 3,
+) -> bool:
+    """Fast heuristic: scan the first few pages for the company name.
+
+    Pass conditions (in order):
+      1. The full normalised company name appears verbatim.
+      2. For single-token names: that token appears at least once.
+      3. For multi-token names: distinctive tokens (≥4 chars, not generic
+         suffixes like "банк"/"group"/"corp") appear ≥3 times in total —
+         single occurrences may be incidental Russian vocabulary
+         (e.g. "точкам" in a disclaimer).
+
+    On parse failure, assumes the doc is relevant (avoid false negatives).
+    """
     try:
         import fitz  # PyMuPDF
+
+        name_lower = company_name.strip().lower()
+        if not name_lower:
+            return True
+        all_tokens = name_lower.split()
+        distinctive_tokens = [
+            t for t in all_tokens
+            if len(t) >= 4 and t not in _GENERIC_NAME_TOKENS
+        ]
+        # If the name only consists of generic tokens (rare, e.g. just "Bank"),
+        # fall back to any ≥4-char token — better than rejecting everything.
+        if not distinctive_tokens:
+            distinctive_tokens = [t for t in all_tokens if len(t) >= 4]
+        # The strictness branch is decided by the ORIGINAL word count, not the
+        # post-filter count: "Точка Банк" → multi-word name, even though only
+        # "точка" survives the generic-suffix filter. This avoids the trap of
+        # incidental Russian vocabulary (e.g. "точкам" in a disclaimer).
+        is_multi_word_name = len(all_tokens) >= 2
 
         with fitz.open(pdf_path) as doc:
             if len(doc) == 0:
                 return True  # empty PDF — let downstream handle it
-            text = doc[0].get_text().lower()
-            # Check for the full company name and individual significant words (≥4 chars)
-            name_lower = company_name.lower()
+            scan_limit = min(pages_to_scan, len(doc))
+            text_parts = []
+            for i in range(scan_limit):
+                try:
+                    text_parts.append(doc[i].get_text().lower())
+                except Exception:
+                    continue
+            text = "\n".join(text_parts)
+
+            # Strongest signal: full multi-word name appears verbatim somewhere.
             if name_lower in text:
                 return True
-            tokens = [t for t in name_lower.split() if len(t) >= 4]
-            if tokens and any(t in text for t in tokens):
-                return True
-            return False
+
+            if not distinctive_tokens:
+                return False
+
+            # Single-word names: require the token (it's already known to be
+            # distinctive — companies like "Озон", "Сбер", "Тинькофф").
+            if not is_multi_word_name:
+                return distinctive_tokens[0] in text
+
+            # Multi-word names: a distinctive token appearing only once may be
+            # incidental Russian vocabulary (e.g. "точкам" in a disclaimer).
+            # Require ≥3 total occurrences of distinctive tokens.
+            hits = sum(text.count(t) for t in distinctive_tokens)
+            return hits >= 3
     except Exception as e:
         logger.debug(f"  Quick relevance check failed for {pdf_path.name}: {e}")
         return True  # on error, assume relevant to avoid false negatives
@@ -1393,6 +1644,88 @@ def _select_citation_repair_materials(draft: str, materials: list[Path], workdir
     return cited or materials
 
 
+_TRUNCATED_CITATION_RE = re.compile(r"`([^`\n]+\.md)`")
+
+
+def _resolve_truncated_citations(text: str, materials: list[Path]) -> tuple[str, int]:
+    """Replace abbreviated citation filenames with the actual material basename.
+
+    Synthesis and repair LLMs sometimes shorten long filenames using ``...``
+    when the corpus has very long basenames (real-world: Stage 2 articles named
+    ``01_T1_claude_research_<long Russian title>.md`` ~80 chars each). The
+    validator does an exact string match against the materials list, so an
+    abbreviated form like ``01_T1_...Финансовые результаты...md`` is rejected
+    despite being unambiguous from the leading ``NN_TM_`` prefix that Stage 2
+    article naming uses by construction.
+
+    For every backtick-wrapped ``*.md`` reference in *text* that contains
+    ``...``, we extract the leading non-``...`` fragment and look for a single
+    material whose basename starts with it. Exactly-one-match is substituted
+    with the full basename; ambiguous (0 or 2+ matches) cases are left alone
+    so the validator and LLM-repair can still flag them.
+
+    Returns the rewritten text and the number of substitutions performed (for
+    logging visibility — silent substitution would mask interesting cases).
+    """
+    if not materials or "..." not in text:
+        return text, 0
+
+    basenames = sorted({p.name for p in materials})
+    substitutions = 0
+
+    def _resolve(match: re.Match) -> str:
+        nonlocal substitutions
+        cited = match.group(1)
+        if "..." not in cited:
+            return match.group(0)
+        # Take the part before the first "..."; strip any path prefix.
+        leading = cited.split("...", 1)[0]
+        leading = leading.rsplit("/", 1)[-1].strip()
+        # Require a non-trivial prefix. "01_" (3 chars) is too generic and could
+        # match multiple files in future corpora — bump to 5 chars to ensure the
+        # prefix carries real identity. Stage 2 articles use "NN_TM_" (6 chars),
+        # so legitimate cases still resolve. Marginal cases (4-char identifiers)
+        # fall through to LLM repair.
+        if len(leading) < 5:
+            return match.group(0)
+        candidates = [name for name in basenames if name.startswith(leading)]
+        if len(candidates) == 1:
+            substitutions += 1
+            return f"`{candidates[0]}`"
+        return match.group(0)
+
+    return _TRUNCATED_CITATION_RE.sub(_resolve, text), substitutions
+
+
+def _dump_failed_draft(
+    processing_dir: Path,
+    filename: str,
+    content: str,
+    issues: list[str],
+    logger: logging.Logger,
+) -> None:
+    """Persist a citation-failed draft to ``_processing/`` for later diagnosis.
+
+    Adds a comment header listing the validation issues so a human can see what
+    was wrong without re-running the validator. Idempotent — overwrites any
+    previous dump from a prior failed run with the same label.
+    """
+    try:
+        processing_dir.mkdir(parents=True, exist_ok=True)
+        path = processing_dir / filename
+        header_lines = [
+            "<!-- Citation validation failed; saved for diagnostics. -->",
+            f"<!-- Issues: {len(issues)} -->",
+        ]
+        for issue in issues:
+            header_lines.append(f"<!--   - {issue} -->")
+        header_lines.append("")
+        path.write_text("\n".join(header_lines) + "\n" + content, encoding="utf-8")
+        logger.error(f"  Failed draft saved for diagnostics: {path}")
+    except OSError as exc:
+        logger.error(f"  Could not save failed draft to {filename}: {exc}")
+
+
 def _repair_citation_artifact(
     draft: str,
     *,
@@ -1400,8 +1733,35 @@ def _repair_citation_artifact(
     logger: logging.Logger,
     materials: list[Path],
     require_evidence: bool = False,
+    failure_dump_label: str | None = None,
 ) -> tuple[str, bool, list[str]]:
+    """Validate and (if needed) repair markdown citations in a draft artifact.
+
+    Pipeline:
+      1. Deterministic ``...`` truncation resolver (fixes most LLM-shortened
+         filenames before validation runs — cheap, no LLM call).
+      2. Validate. On success, return.
+      3. Save the post-resolver draft under ``_processing/<label>_initial_draft.md``
+         so a human can inspect what synthesis produced after deterministic fixes.
+      4. If issues are repairable, retry with an LLM call constrained to the
+         actually-cited materials. Save the repaired draft on failure too.
+
+    When ``failure_dump_label`` is provided, both diagnostic dumps include a
+    header listing the validation issues — invaluable for debugging recurrent
+    citation failures without rerunning the whole stage.
+    """
     allowed_filenames = _allowed_citation_filenames(materials, args.workdir)
+
+    # Deterministic pre-pass: many "unknown markdown filename" failures are LLM
+    # shortening long basenames with ``...``. Resolve these by unique-prefix
+    # match before triggering a costly LLM repair attempt.
+    draft, substitutions = _resolve_truncated_citations(draft, materials)
+    if substitutions:
+        logger.info(
+            f"  Citation resolver: substituted {substitutions} abbreviated filename(s) "
+            f"with the matching basename from the materials list"
+        )
+
     citations_ok, citation_issues = validate_citation_artifact(
         draft,
         require_evidence=require_evidence,
@@ -1409,6 +1769,17 @@ def _repair_citation_artifact(
     )
     if citations_ok:
         return draft, True, []
+
+    # Save the initial (pre-repair) draft so we can inspect what synthesis produced
+    # and which footnotes were broken from the start.
+    if failure_dump_label:
+        _dump_failed_draft(
+            args.processing_dir,
+            f"{failure_dump_label}_initial_draft.md",
+            draft,
+            citation_issues,
+            logger,
+        )
 
     no_footnotes = any("no footnote references found" in issue for issue in citation_issues)
     repairable = any(
@@ -1432,6 +1803,11 @@ def _repair_citation_artifact(
         if require_evidence
         else ""
     )
+    filename_verbatim_rule = (
+        "**FILENAMES MUST BE COPIED VERBATIM from the file listing.** Do not abbreviate "
+        "with `...`. Do not shorten. Do not translate. If a filename is 80 characters "
+        "long, copy all 80 characters. An abbreviated filename will be rejected."
+    )
     if no_footnotes:
         repair_prompt = (
             f"Add footnote citations to this markdown note about {args.company}.\n\n"
@@ -1440,20 +1816,22 @@ def _repair_citation_artifact(
             "1. Add `[^N]` markers after every factual claim, figure, or metric in the body text\n"
             "2. Add a `## Sources` section at the end with footnote definitions\n"
             "3. Each footnote definition MUST reference the **exact source filename** from the file listing\n"
-            "4. Include a concrete location: `стр. X`, `слайд Y`, or `строки A-B`\n"
-            "5. Format: `[^N]: \\`filename.md\\`, стр. X / строки Y–Z — краткое описание`\n"
+            f"4. {filename_verbatim_rule}\n"
+            "5. Include a concrete location: `стр. X`, `слайд Y`, or `строки A-B`\n"
+            "6. Format: `[^N]: \\`filename.md\\`, стр. X / строки Y–Z — краткое описание`\n"
             f"{evidence_rule}"
-            "6. Convert any existing `[SRC: ...]` tags into proper `[^N]` footnotes\n"
-            "7. Keep ALL body text and section structure intact — do not shorten or summarize\n\n"
+            "7. Convert any existing `[SRC: ...]` tags into proper `[^N]` footnotes\n"
+            "8. Keep ALL body text and section structure intact — do not shorten or summarize\n\n"
             f"Draft markdown:\n\n{draft}"
         )
     else:
         repair_prompt = (
             f"Repair the citations in this markdown note about {args.company}.\n\n"
             "Return the FULL corrected markdown document.\n"
-            "Keep all body text and section structure intact.\n"
+            "Keep all body text and section structure intact.\n\n"
+            f"{filename_verbatim_rule}\n\n"
             "Rewrite footnote definitions conservatively so that every footnote:\n"
-            "- cites only exact markdown basenames from the source file list\n"
+            "- cites only exact markdown basenames from the source file list (verbatim, no `...`)\n"
             "- includes a concrete location: `стр. X`, `слайд Y`, or `строки A-B`\n"
             "- uses line numbers for web articles when no page/slide marker exists\n"
             f"{evidence_rule}"
@@ -1473,6 +1851,16 @@ def _repair_citation_artifact(
         return draft, False, citation_issues
 
     repaired = _postprocess_citations(repaired, logger, language=args.language)
+    # Same deterministic resolver pass as on the initial draft — repair LLMs
+    # can still emit "..."-abbreviated filenames despite the prompt rule, and
+    # there's no point triggering a *third* LLM call when prefix-match resolves
+    # them for free.
+    repaired, repair_substitutions = _resolve_truncated_citations(repaired, materials)
+    if repair_substitutions:
+        logger.info(
+            f"  Citation resolver (post-repair): substituted {repair_substitutions} "
+            f"abbreviated filename(s) in the repaired draft"
+        )
     citations_ok, repaired_issues = validate_citation_artifact(
         repaired,
         require_evidence=require_evidence,
@@ -1480,6 +1868,16 @@ def _repair_citation_artifact(
     )
     if citations_ok:
         return repaired, True, []
+    # Repair attempted but still invalid — preserve the repaired draft too so we
+    # can compare what changed (or didn't) between initial and repair attempts.
+    if failure_dump_label:
+        _dump_failed_draft(
+            args.processing_dir,
+            f"{failure_dump_label}_repaired_draft.md",
+            repaired,
+            repaired_issues,
+            logger,
+        )
     return repaired, False, repaired_issues
 
 
@@ -1514,38 +1912,28 @@ def _two_pass_or_direct(
         )
 
     logger.info("Large material set — two-pass processing")
-    chunks = chunk_file_list(materials, args.chunk_size)
+    # Pre-split any single .md file that exceeds chunk_size so a giant document
+    # doesn't end up alone in one over-budget chunk.
+    split_dir = args.processing_dir / "_splits" / extract_task
+    materials_for_chunking, alias_map = split_large_markdown_files(
+        materials, args.chunk_size, split_dir,
+    )
+    chunks = chunk_file_list(materials_for_chunking, args.chunk_size)
     _eff_extract, _mod_extract = _qp(args, extract_task)
     pass1_workers = min(len(chunks), args.pass1_workers)
 
-    if pass1_workers <= 1:
-        extracts: list[str] = []
-        for i, chunk in enumerate(chunks, 1):
-            logger.info(f"  Pass 1 — chunk {i}/{len(chunks)}")
-            resp = call_claude_with_files(
-                extract_prompt, chunk, _mod_extract, args.timeout, logger, effort=_eff_extract,
-            )
-            if resp:
-                extracts.append(resp)
-    else:
-        logger.info(f"  Pass 1 — {len(chunks)} chunks with {pass1_workers} parallel workers")
-        extracts_indexed: list[tuple[int, str]] = []
-
-        def _extract_chunk(idx_chunk: tuple[int, list[Path]]) -> tuple[int, str | None]:
-            idx, chunk = idx_chunk
-            logger.info(f"  Pass 1 — chunk {idx}/{len(chunks)}")
-            resp = call_claude_with_files(
-                extract_prompt, chunk, _mod_extract, args.timeout, logger, effort=_eff_extract,
-            )
-            return idx, resp
-
-        with ThreadPoolExecutor(max_workers=pass1_workers) as pool:
-            futures = {pool.submit(_extract_chunk, (i, ch)): i for i, ch in enumerate(chunks, 1)}
-            for future in as_completed(futures):
-                idx, resp = future.result()
-                if resp:
-                    extracts_indexed.append((idx, resp))
-        extracts = [text for _, text in sorted(extracts_indexed)]
+    extracts, coverage_warning = _run_pass1_extract(
+        chunks, args, logger,
+        extract_prompt=extract_prompt,
+        extract_task=extract_task,
+        model=_mod_extract,
+        effort=_eff_extract,
+        pass1_workers=pass1_workers,
+        alias_map=alias_map,
+    )
+    if not extracts:
+        logger.error("Pass 1 produced no extracts — every chunk failed")
+        return None
 
     combined = _reduce_extracts_to_fit_context(
         extracts, args, logger,
@@ -1554,10 +1942,192 @@ def _two_pass_or_direct(
     )
     if not combined:
         return None
+    # Belt-and-braces: rewrite any split filenames that survived reduction so the
+    # final synthesis prompt only sees original corpus filenames.
+    if alias_map:
+        combined = rewrite_split_filenames(combined, alias_map)
+
+    if coverage_warning:
+        # Surface partial-failure context to the synthesizing model so it can
+        # qualify confidence in the final artifact (and to humans reading the doc).
+        combined = f"{coverage_warning}\n\n{combined}"
 
     full_prompt = f"{prompt}\n\n{extracted_data_label}:\n{combined}"
     _effort, _model = _qp(args, synthesize_task)
-    return call_claude(full_prompt, _model, args.timeout * timeout_multiplier, logger, effort=_effort)
+    result = call_claude(full_prompt, _model, args.timeout * timeout_multiplier, logger, effort=_effort)
+    if result and coverage_warning:
+        # Prepend a visible coverage banner to the final artifact too — synthesis
+        # prompts may not reproduce the warning verbatim.
+        result = f"{coverage_warning}\n\n{result}"
+    return result
+
+
+_PASS1_FAILURE_THRESHOLD = 0.20  # >20% chunk failures → fail Stage 5/6
+
+
+def _run_pass1_extract(
+    chunks: list[list[Path]],
+    args: Namespace,
+    logger: logging.Logger,
+    *,
+    extract_prompt: str,
+    extract_task: str,
+    model: str,
+    effort: str,
+    pass1_workers: int,
+    alias_map: dict[str, str] | None = None,
+    failure_threshold: float = _PASS1_FAILURE_THRESHOLD,
+) -> tuple[list[str], str | None]:
+    """Run Pass 1 extraction across chunks with on-disk caching and partial-failure tolerance.
+
+    Cached extracts in ``_processing/_extracts_<task>/`` survive crashes mid-pass. The
+    fingerprint over the chunk list invalidates the cache when:
+      - any input file's content (not just size) changes,
+      - the extraction prompt template, model, effort, or language changes,
+      - the chunk layout changes.
+
+    A single chunk failure no longer aborts the whole pass — it is logged and skipped.
+    However, if more than ``failure_threshold`` of chunks fail (default 20%), the pass
+    is treated as failed and an empty extract list is returned: this protects the
+    user-facing Stage 5/6 artifacts from silently being synthesized from a partial
+    corpus. Just below the threshold, a coverage warning string is returned alongside
+    the extracts so downstream code can prepend it to the final artifact.
+
+    Returns ``(extracts, coverage_warning)``. ``coverage_warning`` is ``None`` when
+    every chunk succeeded and a human-readable banner string otherwise.
+    """
+    cache_dir = args.processing_dir / f"_extracts_{extract_task}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = cache_dir / "manifest.json"
+
+    # Cross-cutting parameters that change the *meaning* of a cached extract even
+    # when the input bytes are identical: prompt template, model, effort, language.
+    extra = "\n".join([
+        f"prompt_sha1={hashlib.sha1(extract_prompt.encode('utf-8')).hexdigest()}",
+        f"model={model}",
+        f"effort={effort}",
+        f"language={getattr(args, 'language', '') or ''}",
+        f"task={extract_task}",
+    ])
+    fingerprint = chunk_fingerprint(chunks, extra=extra)
+
+    cached_fingerprint: str | None = None
+    if manifest_path.exists():
+        try:
+            cached_fingerprint = json.loads(manifest_path.read_text(encoding="utf-8")).get("fingerprint")
+        except (json.JSONDecodeError, OSError, TypeError, ValueError):
+            cached_fingerprint = None
+
+    if cached_fingerprint != fingerprint:
+        # Drop stale cache (chunking changed → indices no longer aligned).
+        for stale in cache_dir.glob("chunk_*.md"):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        try:
+            manifest_path.write_text(
+                json.dumps({"fingerprint": fingerprint}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _chunk_path(idx: int) -> Path:
+        return cache_dir / f"chunk_{idx:03d}.md"
+
+    def _load_cached(idx: int) -> str | None:
+        path = _chunk_path(idx)
+        if not path.exists():
+            return None
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        return text if text.strip() else None
+
+    def _save(idx: int, text: str) -> None:
+        try:
+            _chunk_path(idx).write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+
+    def _process(idx: int, chunk: list[Path]) -> tuple[int, str | None]:
+        cached = _load_cached(idx)
+        if cached is not None:
+            logger.info(f"  Pass 1 — chunk {idx}/{len(chunks)} (cached)")
+            return idx, cached
+        logger.info(f"  Pass 1 — chunk {idx}/{len(chunks)}")
+        try:
+            resp = call_claude_with_files(
+                extract_prompt, chunk, model, args.timeout, logger, effort=effort,
+            )
+        except Exception as exc:
+            logger.error(f"  Pass 1 — chunk {idx}/{len(chunks)} crashed: {exc}")
+            return idx, None
+        if resp:
+            _save(idx, resp)
+        return idx, resp
+
+    indexed: list[tuple[int, str]] = []
+    failed: list[int] = []
+
+    if pass1_workers <= 1:
+        for i, chunk in enumerate(chunks, 1):
+            idx, resp = _process(i, chunk)
+            if resp:
+                indexed.append((idx, resp))
+            else:
+                failed.append(idx)
+    else:
+        logger.info(f"  Pass 1 — {len(chunks)} chunks with {pass1_workers} parallel workers")
+        with ThreadPoolExecutor(max_workers=pass1_workers) as pool:
+            futures = {pool.submit(_process, i, ch): i for i, ch in enumerate(chunks, 1)}
+            for future in as_completed(futures):
+                submitted_idx = futures[future]
+                try:
+                    idx, resp = future.result()
+                except Exception as exc:
+                    logger.error(f"  Pass 1 — chunk {submitted_idx}/{len(chunks)} raised: {exc}")
+                    failed.append(submitted_idx)
+                    continue
+                if resp:
+                    indexed.append((idx, resp))
+                else:
+                    failed.append(idx)
+
+    coverage_warning: str | None = None
+    if failed:
+        failure_rate = len(failed) / len(chunks) if chunks else 0.0
+        sorted_failed = sorted(failed)
+        if failure_rate > failure_threshold:
+            logger.error(
+                f"  Pass 1 — {len(failed)}/{len(chunks)} chunk(s) failed "
+                f"({failure_rate * 100:.0f}% > {failure_threshold * 100:.0f}% threshold). "
+                f"Failed chunks: {sorted_failed}. Aborting Pass 1 to avoid synthesizing "
+                f"a partial-corpus artifact that looks complete."
+            )
+            return [], None
+        logger.warning(
+            f"  Pass 1 — {len(failed)}/{len(chunks)} chunk(s) failed "
+            f"({failure_rate * 100:.0f}%, within {failure_threshold * 100:.0f}% threshold). "
+            f"Failed chunks: {sorted_failed}. Continuing with {len(indexed)} successful extract(s)."
+        )
+        coverage_warning = (
+            f"> ⚠️ **Coverage warning:** {len(failed)}/{len(chunks)} source chunk(s) failed "
+            f"extraction during Pass 1 (chunks {sorted_failed}). The synthesis below was "
+            f"produced from a **partial corpus** ({len(indexed)} of {len(chunks)} chunks "
+            f"= {(1 - failure_rate) * 100:.0f}% coverage). Confidence levels in the document "
+            f"should be read with this gap in mind."
+        )
+
+    ordered = [text for _, text in sorted(indexed)]
+    if alias_map:
+        # Rewrite [SRC: foo__partNN.md, ...] → [SRC: foo.md, ...] so downstream
+        # citation validation (which knows only original corpus filenames) accepts them.
+        ordered = [rewrite_split_filenames(text, alias_map) for text in ordered]
+
+    return ordered, coverage_warning
 
 
 def _reduce_extracts_to_fit_context(
@@ -1623,6 +2193,9 @@ def stage_1_scan_and_queries(args: Namespace, logger: logging.Logger, prompts_di
     lang_instr = lang_suffix(args.language)
     use_claude_search = args.search_engine == "claude"
     search_mode_instruction = _build_search_mode_instruction(args.search_engine)
+    jurisdiction = _detect_jurisdiction(args.company, args.parent_company, getattr(args, "context", "") or "")
+    claude_jurisdiction_block, ddg_jurisdiction_block = _build_jurisdiction_blocks(jurisdiction, args.company)
+    logger.info(f"Stage 1: jurisdiction resolved as '{jurisdiction}'")
 
     prompt = template.format(
         company=args.company,
@@ -1630,6 +2203,9 @@ def stage_1_scan_and_queries(args: Namespace, logger: logging.Logger, prompts_di
         context=context,
         summaries=summaries or "(empty — no materials yet)",
         search_mode_instruction=search_mode_instruction,
+        jurisdiction=jurisdiction,
+        claude_jurisdiction_block=claude_jurisdiction_block,
+        ddg_jurisdiction_block=ddg_jurisdiction_block,
         language_instruction=lang_instr,
     )
 
@@ -1639,14 +2215,33 @@ def stage_1_scan_and_queries(args: Namespace, logger: logging.Logger, prompts_di
         logger.error("Failed to generate search queries/themes")
         return None
 
+    def _dump_raw_response(reason: str) -> None:
+        """Persist Claude's raw output so the failure is debuggable after the fact."""
+        try:
+            dump_path = args.processing_dir / "stage_1_raw_response.txt"
+            dump_path.write_text(
+                f"# {reason}\n# search_engine={args.search_engine}\n\n{response}",
+                encoding="utf-8",
+            )
+            logger.error(f"  Raw Claude response saved to {dump_path}")
+        except OSError as exc:
+            logger.error(f"  Could not save raw response: {exc}")
+
     queries = extract_json_from_response(response)
     if not isinstance(queries, list):
         logger.error("Claude returned invalid JSON")
+        _dump_raw_response("Stage 1 failure: extract_json_from_response did not return a list")
         return None
 
     queries = [q for q in queries if isinstance(q, str)]
     if not validate_stage_1_output(args.search_engine, queries):
-        logger.error("Claude returned invalid Stage 1 output for the selected search mode")
+        logger.error(
+            f"Claude returned invalid Stage 1 output for {args.search_engine} mode "
+            f"(got {len(queries)} item(s); see stage_1_raw_response.txt for the response)"
+        )
+        _dump_raw_response(
+            f"Stage 1 failure: validator rejected len={len(queries)} for mode={args.search_engine}"
+        )
         return None
 
     label = "research themes" if use_claude_search else "search queries"
@@ -1941,7 +2536,9 @@ def stage_3_org_structure(args: Namespace, logger: logging.Logger, prompts_dir: 
     logger.info("Stage 3/6: Organizational structure")
     logger.info("=" * 60)
 
-    materials = collect_materials(args.workdir)
+    # Stage 3 reads source materials only — exclude Analytics/ so a rerun after Stage 5/6
+    # doesn't fold prior synthesized outputs back into org-structure evidence.
+    materials = collect_materials(args.workdir, exclude_dirs={DIR_ANALYTICS})
     template = load_prompt("stage_3_org_structure", prompts_dir)
     context = context_block(args)
     lang_instr = lang_suffix(args.language)
@@ -2180,7 +2777,9 @@ def stage_5_facts_and_figures(args: Namespace, logger: logging.Logger, prompts_d
     logger.info("Stage 5/6: Facts and figures")
     logger.info("=" * 60)
 
-    materials = collect_materials(args.workdir)
+    # Stage 5 must not re-ingest its own previous output on rerun, so exclude Analytics/.
+    # Stage 6 keeps Analytics/ in scope (default) because it consumes Facts and Figures.md.
+    materials = collect_materials(args.workdir, exclude_dirs={DIR_ANALYTICS})
     template = load_prompt("stage_5_facts_figures", prompts_dir)
     context = context_block(args)
     lang_instr = lang_suffix(args.language)
@@ -2200,11 +2799,18 @@ def stage_5_facts_and_figures(args: Namespace, logger: logging.Logger, prompts_d
             f"Extract ALL quantitative facts, figures, metrics, dates, market shares, targets, and guidance for "
             f"{args.company} from the provided files. "
             f"For EVERY fact, tag with source: [SRC: filename.md, стр. X / строки Y–Z]. "
-            f"Use the exact filenames from the file listing. Preserve page markers like <!-- Страницы X–Y -->."
+            f"**Copy each filename verbatim from the file listing — do NOT abbreviate with `...`, "
+            f"do NOT shorten, do NOT translate. Long Russian/English filenames must be reproduced "
+            f"in full, including the entire suffix.** "
+            f"Preserve page markers like <!-- Страницы X–Y -->."
         ),
         extract_task="extract",
         synthesize_task="synthesize",
-        reduction_instruction=f"Consolidate extracted facts and figures for {args.company} into a compact analyst note. Preserve all [SRC: ...] source tags.",
+        reduction_instruction=(
+            f"Consolidate extracted facts and figures for {args.company} into a compact analyst note. "
+            f"Preserve all [SRC: ...] source tags **with their full verbatim filenames — never replace "
+            f"any part of a filename with `...`**."
+        ),
         reduction_task="extract",
         timeout_multiplier=2,
     )
@@ -2218,6 +2824,7 @@ def stage_5_facts_and_figures(args: Namespace, logger: logging.Logger, prompts_d
         args=args,
         logger=logger,
         materials=materials,
+        failure_dump_label="stage_5_facts",
     )
     if not citations_ok:
         logger.error("Facts and figures citation validation failed:")
@@ -2255,13 +2862,20 @@ def stage_6_generate_strategy(args: Namespace, logger: logging.Logger, prompts_d
             f"winning aspiration, where to play, how to win, capabilities, management systems, market trends, "
             f"and risks. Preserve concrete figures. "
             f"For EVERY thesis, tag with source: [SRC: filename.md, стр. X / строки Y–Z]. "
-            f"Use the exact filenames from the file listing. Preserve page markers like <!-- Страницы X–Y -->. "
+            f"**Copy each filename verbatim from the file listing — do NOT abbreviate with `...`, "
+            f"do NOT shorten, do NOT translate. Long Russian/English filenames must be reproduced "
+            f"in full, including the entire suffix.** "
+            f"Preserve page markers like <!-- Страницы X–Y -->. "
             f"Mark each source as DIRECT (company explicitly states this strategy/target) or INDIRECT "
             f"(inferred from actions/data): [SRC: filename.md, стр. X, DIRECT] or [SRC: filename.md, стр. X, INDIRECT]."
         ),
         extract_task="extract_strategy",
         synthesize_task="synthesize_strategy",
-        reduction_instruction=f"Consolidate extracted strategic theses for {args.company} into a compact strategy working note. Preserve all [SRC: ...] source tags.",
+        reduction_instruction=(
+            f"Consolidate extracted strategic theses for {args.company} into a compact strategy working note. "
+            f"Preserve all [SRC: ...] source tags **with their full verbatim filenames — never replace "
+            f"any part of a filename with `...`**."
+        ),
         reduction_task="extract_strategy",
         extracted_data_label="Extracted strategic theses",
         timeout_multiplier=2,
@@ -2277,6 +2891,7 @@ def stage_6_generate_strategy(args: Namespace, logger: logging.Logger, prompts_d
         logger=logger,
         materials=materials,
         require_evidence=True,
+        failure_dump_label="stage_6_strategy",
     )
     if not citations_ok:
         logger.error("Strategy citation validation failed:")
@@ -2304,6 +2919,30 @@ def stage_7_confidence(args: Namespace, logger: logging.Logger) -> Path | None:
     if not strategy_path.exists():
         logger.error(f"Strategy file not found: {strategy_path}")
         return None
+
+    # Staleness guard: if Strategy.md predates the newest source material, the score
+    # may not reflect the current corpus. Warn loudly so the operator can decide to rerun.
+    try:
+        strategy_mtime = strategy_path.stat().st_mtime
+        source_materials = collect_materials(args.workdir, exclude_dirs={DIR_ANALYTICS})
+        newest_source_mtime = 0.0
+        newest_source: Path | None = None
+        for src in source_materials:
+            try:
+                m = src.stat().st_mtime
+            except OSError:
+                continue
+            if m > newest_source_mtime:
+                newest_source_mtime = m
+                newest_source = src
+        if newest_source is not None and newest_source_mtime > strategy_mtime + 1:
+            logger.warning(
+                f"Strategy file is older than newest source material ({newest_source.name}); "
+                f"confidence scoring may not reflect current corpus. Consider rerunning with "
+                f"--from-stage 5."
+            )
+    except OSError:
+        pass
 
     strategy_text = strategy_path.read_text(encoding="utf-8")
     sources_data = _load_sources(args.workdir)
