@@ -1,0 +1,141 @@
+# Rule pack для Stage 3 — Org Structure (Hypothesis).
+# См. rule_packs/_meta.yaml для описания схемы и таксономии.
+# Phase 1: каркас. forbidden_pattern / llm_check_prompt — минимальные.
+
+version: 1
+stage: stage_3
+description: |
+  Каркас правил консистентности для Stage 3 (org structure). Покрывает
+  пять классов нарушений, выявленных при ревью артефакта Точки:
+  AUTHORITY (полномочия), ENTITY (entity-resolution), NUMERIC (суммы
+  долей), UNKNOWN_SPECIFICITY (конкретика рядом с «не раскрыто»),
+  METHODOLOGY (двойной учёт оргединиц), CITATION.
+
+rules:
+  # --- AUTHORITY ----------------------------------------------------------
+
+  - id: AUTHORITY_001
+    severity: high
+    description: |
+      Акционер, СД или менеджмент обозначены как субъект, отзывающий
+      банковскую лицензию.
+    rationale: |
+      Лицензию отзывает только регулятор (ЦБ РФ, ст. 20 ФЗ «О банках»).
+      См. prompts/_glossary_authorities.md §1.1, §3.1.
+    requires_source_check: false
+    forbidden_pattern: ""        # будет заполнено в Фазе 3 (M5-light)
+    llm_check_prompt: ""         # будет заполнено в Фазе 2 (Stage 8a)
+
+  - id: AUTHORITY_002
+    severity: high
+    description: |
+      Аналитику или рейтинговому агентству приписаны полномочия обязывать
+      эмитента к действиям («Markswebb обязал», «по требованию RAEX»).
+    rationale: |
+      Аналитики оценивают, не управляют. См. глоссарий §1.5, §3.6.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: AUTHORITY_003
+    severity: medium
+    description: |
+      Менеджмент описан как утверждающий стратегию или дивиденды без
+      участия СД и общего собрания акционеров.
+    rationale: |
+      Корпоративные процедуры распределены по органам — см. §1.3, §1.4.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- ENTITY -------------------------------------------------------------
+
+  - id: ENTITY_001
+    severity: high
+    description: |
+      Одна и та же сущность фигурирует под двумя ролями (например, СП и
+      управленческий холдинг) без явного указания alias.
+    rationale: |
+      Двоение юр.лиц — основной класс ошибок Stage 3 в кейсе Точки.
+      См. глоссарий §3.3.
+    requires_source_check: true
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: ENTITY_002
+    severity: medium
+    description: |
+      Бренд и лицензированное юрлицо смешаны без явной оговорки, что это
+      одна и та же сущность.
+    rationale: |
+      См. глоссарий §2 (различение юр.лиц).
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- NUMERIC ------------------------------------------------------------
+
+  - id: NUMERIC_001
+    severity: high
+    description: |
+      Сумма долей акционеров в таблице владения не равна 100% (с учётом
+      округления) и при этом отсутствует явная оговорка о причине
+      расхождения.
+    rationale: |
+      Нарушение базовой числовой консистентности. См. §3.2 глоссария.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: NUMERIC_002
+    severity: medium
+    description: |
+      В одной таблице смешаны прямое и косвенное владение без оговорки,
+      из-за чего возможны двойные суммирования.
+    rationale: |
+      См. §3.2.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- UNKNOWN_SPECIFICITY ------------------------------------------------
+
+  - id: UNKNOWN_SPECIFICITY_001
+    severity: high
+    description: |
+      В разделе помечено «не раскрыто / не публикуется», и тут же делается
+      конкретное утверждение о численности, составе, ролях этой сущности
+      без пометки [INFERRED].
+    rationale: |
+      См. §3.4 глоссария.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- METHODOLOGY --------------------------------------------------------
+
+  - id: METHODOLOGY_001
+    severity: high
+    description: |
+      Одна и та же оргединица (круг, департамент, направление) одновременно
+      присутствует в категориях «с известным лидером» и «без лидера», что
+      ведёт к double-counting.
+    rationale: |
+      См. §3.5 глоссария.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- CITATION -----------------------------------------------------------
+
+  - id: CITATION_001
+    severity: medium
+    description: |
+      Footnote ссылается на несуществующий или неупомянутый в источниках
+      файл / страницу.
+    rationale: |
+      Дублирует поведение validate_citation_artifact() для чтения
+      cleanroom-ревьюером в Stage 8a.
+    requires_source_check: true
+    forbidden_pattern: ""
+    llm_check_prompt: ""

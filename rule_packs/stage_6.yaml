@@ -1,0 +1,178 @@
+# Rule pack для Stage 6 — Strategy Generation.
+# См. rule_packs/_meta.yaml для описания схемы и таксономии.
+# Phase 1: каркас.
+#
+# Stage 6 — единственная стадия, для которой M5-light (Phase 3) тоже
+# планируется реализовать: regex-проверки на authority patterns и
+# forbidden phrases. Поэтому именно здесь forbidden_pattern имеет смысл
+# заполнять в Phase 3, а не сразу в Phase 1.
+
+version: 1
+stage: stage_6
+description: |
+  Каркас правил консистентности для Stage 6 (strategy). Stage 6 особенно
+  чувствителен к AUTHORITY (фалсифайеры с приписыванием полномочий),
+  METHODOLOGY (overclaiming из лендингов, причинность vs корреляция) и
+  ENTITY (точность юрлиц при описании bets). Существующий silent
+  contradiction-and-authority audit в prompts/stage_6_strategy_generation.md
+  работает как preflight перед этим rule pack — этот пакет описывает
+  правила для cleanroom-ревьюера Stage 8a (Фаза 2) и для regex-линтера
+  M5-light (Фаза 3).
+
+rules:
+  # --- AUTHORITY ----------------------------------------------------------
+
+  - id: AUTHORITY_001
+    severity: high
+    description: |
+      Falsifier или тезис описывает действие, требующее регуляторного
+      решения, как одностороннее действие акционера/менеджмента.
+      Канонический кейс: «акционер отзывает банковскую лицензию».
+    rationale: |
+      См. глоссарий §1.1, §3.1. Stage 6 уже содержит preflight-проверку
+      этого класса в prompts/stage_6_strategy_generation.md (раздел
+      «Final contradiction and authority audit»), но cleanroom-ревьюер
+      должен ловить пропущенные случаи.
+    requires_source_check: false
+    forbidden_pattern: ""        # Phase 3: regex на «акционер … отзовёт лицензию» и т.п.
+    llm_check_prompt: ""
+
+  - id: AUTHORITY_002
+    severity: medium
+    description: |
+      Менеджмент описан как утверждающий стратегию или дивиденды без
+      решений СД и общего собрания.
+    rationale: |
+      См. глоссарий §1.3, §1.4.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: AUTHORITY_003
+    severity: medium
+    description: |
+      Аналитику или рейтинговому агентству приписано полномочие изменить
+      операционную модель компании.
+    rationale: |
+      См. глоссарий §1.5, §3.6.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- ENTITY -------------------------------------------------------------
+
+  - id: ENTITY_001
+    severity: medium
+    description: |
+      В описании bet или competitive advantage смешаны parent / operating
+      / brand entity без явного указания, к какому юрлицу относится
+      P&L / лицензия / клиентская база.
+    rationale: |
+      См. глоссарий §2 + раздел «Entity vs group precision» в
+      prompts/stage_6_strategy_generation.md.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- NUMERIC ------------------------------------------------------------
+
+  - id: NUMERIC_001
+    severity: medium
+    description: |
+      В таблице North Star метрик указан диапазон вместо anchor-figure
+      без явной природы «from-to target».
+    rationale: |
+      Anchor-figure rule из prompts/stage_6_strategy_generation.md §1.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: NUMERIC_002
+    severity: medium
+    description: |
+      Цифры в Stage 6 расходятся с Facts and Figures (Stage 5) без
+      оговорки о разной методологии или периоде.
+    rationale: |
+      Rule 1a из prompts/stage_6_strategy_generation.md.
+    requires_source_check: true
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- UNKNOWN_SPECIFICITY ------------------------------------------------
+
+  - id: UNKNOWN_SPECIFICITY_001
+    severity: medium
+    description: |
+      В блоке «Что неизвестно» помечено отсутствие данных, и одновременно
+      в substantive content того же раздела делается уверенное
+      количественное утверждение без [INFERRED].
+    rationale: |
+      Внутренняя нестыковка: section claims to lack data and uses it.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- METHODOLOGY --------------------------------------------------------
+
+  - id: METHODOLOGY_001
+    severity: high
+    description: |
+      Falsifier (поле «Что бы опровергло») сформулирован как
+      неисполнимое или юридически невозможное действие (например,
+      «акционер отзовёт лицензию»).
+    rationale: |
+      См. proposal §Implementation details, описание causality vs
+      correlation и falsifier feasibility.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: METHODOLOGY_002
+    severity: medium
+    description: |
+      Стратегический тезис основан только на содержимом продуктового
+      лендинга / маркетинговой страницы без подкрепления инвестициями /
+      M&A / наймом / финансовыми результатами.
+    rationale: |
+      Раздел «Overclaiming from product pages» из существующего
+      prompts/stage_6_strategy_generation.md.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: METHODOLOGY_003
+    severity: medium
+    description: |
+      Корреляция презентована как причинность без пометки [INFERRED] и
+      без эпистемического хеджирования.
+    rationale: |
+      Раздел «Causality vs correlation» из существующего prompt.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- CITATION -----------------------------------------------------------
+
+  - id: CITATION_001
+    severity: medium
+    description: |
+      Footnote не содержит обязательного evidence-маркера
+      [DECLARED]/[SUPPORTED]/[INFERRED] — нарушение format contract
+      Stage 6.
+    rationale: |
+      Дублирует поведение validate_citation_artifact(require_evidence=True);
+      правило живёт здесь для Stage 8a.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: CITATION_002
+    severity: high
+    description: |
+      Citation помечена [DECLARED], но в источнике компания этот тезис
+      явно не декларирует (требует Stage 8c).
+    rationale: |
+      См. proposal §Stage 8c.
+    requires_source_check: true
+    forbidden_pattern: ""
+    llm_check_prompt: ""

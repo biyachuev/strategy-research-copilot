@@ -1,0 +1,156 @@
+# Rule pack для Stage 5 — Facts and Figures.
+# См. rule_packs/_meta.yaml для описания схемы и таксономии.
+# Phase 1: каркас.
+
+version: 1
+stage: stage_5
+description: |
+  Каркас правил консистентности для Stage 5 (facts & figures). Stage 5 —
+  это таблицы цифр, поэтому центр тяжести правил здесь NUMERIC и
+  METHODOLOGY (сравнение по разной базе, противоречивые периоды). Также
+  релевантны ENTITY (несколько юрлиц с разной отчётностью) и CITATION.
+
+rules:
+  # --- AUTHORITY ----------------------------------------------------------
+
+  - id: AUTHORITY_001
+    severity: medium
+    description: |
+      Целевые показатели приписываются акционеру или регулятору как их
+      «требования» вместо целей самой компании или прогнозов аналитиков.
+    rationale: |
+      Stage 5 чаще консолидирует чужие целевые показатели, чем выдумывает
+      полномочия. См. глоссарий §1.1, §1.2.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- ENTITY -------------------------------------------------------------
+
+  - id: ENTITY_001
+    severity: high
+    description: |
+      Одни и те же финансовые показатели приписаны разным юрлицам
+      группы (банк vs холдинг), и из контекста невозможно понять, чьи
+      это цифры.
+    rationale: |
+      Балансы банка и группы по МСФО не совпадают; смешение делает таблицу
+      бессмысленной. См. глоссарий §2.
+    requires_source_check: true
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- NUMERIC ------------------------------------------------------------
+
+  - id: NUMERIC_001
+    severity: high
+    description: |
+      Доли в таблице рыночных шер / сегментных шер не суммируются к 100%
+      (или к ожидаемой сумме рынка) и при этом нет явной оговорки.
+    rationale: |
+      Базовая числовая консистентность. См. глоссарий §3.2.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: NUMERIC_002
+    severity: high
+    description: |
+      Один и тот же показатель указан с двумя разными значениями в
+      разных секциях документа без оговорки о разных периодах /
+      методологиях.
+    rationale: |
+      Stage 5 объединяет данные из разных источников; противоречивые
+      цифры — частый дефект.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: NUMERIC_003
+    severity: medium
+    description: |
+      Динамика (год-к-году) посчитана между значениями, относящимися к
+      разным методологиям (RAS vs IFRS, year-end vs mid-year).
+    rationale: |
+      См. глоссарий §3.7.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: NUMERIC_004
+    severity: medium
+    description: |
+      В таблице целевых значений «Current» и «Target» относятся к разным
+      периодам или единицам без явной нормировки.
+    rationale: |
+      Anchor-figure rule из prompts/stage_6_strategy_generation.md
+      применим и здесь.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- UNKNOWN_SPECIFICITY ------------------------------------------------
+
+  - id: UNKNOWN_SPECIFICITY_001
+    severity: medium
+    description: |
+      Утверждение о цифре, которая «не раскрыта» в материалах, рядом с
+      конкретным значением без пометки [INFERRED] и без источника.
+    rationale: |
+      Часто случается при смешении прогнозов аналитиков и фактов.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- METHODOLOGY --------------------------------------------------------
+
+  - id: METHODOLOGY_001
+    severity: high
+    description: |
+      Сравнение значения компании с рыночным средним / конкурентами по
+      разным методологиям приводится как факт без оговорки.
+    rationale: |
+      См. глоссарий §3.7.
+    requires_source_check: true
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: METHODOLOGY_002
+    severity: medium
+    description: |
+      Head-to-head ранжирование без указания методологии (кто оценивал,
+      по каким критериям, на какой выборке).
+    rationale: |
+      Stage 5 — единственное место, где live numerical scores конкурентов
+      должны быть с методологией; иначе Stage 6 их «съест» и пересажает в
+      «top-3 / top-5» формулировки.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  # --- CITATION -----------------------------------------------------------
+
+  - id: CITATION_001
+    severity: medium
+    description: |
+      Footnote не содержит файла, страницы/слайда или строк — нарушение
+      contract format из prompts/stage_5_facts_figures.md.
+    rationale: |
+      Поведение совпадает с validate_citation_artifact(); правило живёт
+      здесь для Stage 8a, чтобы ревьюер видел issues и без запуска
+      детерминированного валидатора.
+    requires_source_check: false
+    forbidden_pattern: ""
+    llm_check_prompt: ""
+
+  - id: CITATION_002
+    severity: high
+    description: |
+      Footnote ссылается на источник, который не подтверждает утверждение
+      (требует Stage 8c — evidence spot-check).
+    rationale: |
+      См. proposal §Stage 8c. В Phase 1 правило задекларировано, но не
+      исполняется.
+    requires_source_check: true
+    forbidden_pattern: ""
+    llm_check_prompt: ""

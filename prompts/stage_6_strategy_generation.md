@@ -56,6 +56,18 @@ Confidence rubric:
 
 These sub-blocks turn the document from a confident consulting deck into an analytical memo: every section is honest about what it does and does not know, surfaces the evidence that already pushes against it, and names the specific signal that would change the conclusion.
 
+### Final contradiction and authority audit
+
+Before returning the final strategy, do a final internal audit of the complete draft and silently fix any issues found. Do **not** add a separate audit section unless a material unresolved contradiction remains.
+
+Check especially:
+- **Legal/regulatory authority:** do not assign powers to a company, shareholder, CEO, board, regulator, or court unless the cited materials support that actor having those powers. Example: a shareholder may decide to restructure, liquidate, stop investing in, or migrate business from a licensed bank, but it cannot itself "revoke" a banking license if only the central bank has that power. Phrase such falsifiers as observable corporate actions plus the required legal/regulatory process.
+- **Entity vs group precision:** distinguish parent company, operating company, bank legal entity, holding company, subsidiary, partner, regulator, and shareholder. If a claim concerns one entity's balance sheet, license, clients, or P&L, name the entity precisely.
+- **Dates and methodologies:** reconcile figures with their periods and standards (RAS vs IFRS, year-end vs mid-year, company-reported vs rating-agency methodology). If two figures differ, keep both only if the date/methodology difference is explicit; otherwise use the more authoritative source and lower confidence.
+- **Falsifier feasibility:** every "Что бы опровергло" item must describe a specific observable state of the world that is legally and operationally plausible. Avoid impossible shortcuts such as "the shareholder revokes a license" or "clients are transferred" without a mechanism.
+- **Causality vs correlation:** if the evidence only shows that two things happened together, mark the strategic interpretation as [INFERRED] and weaken the wording.
+- **Overclaiming from product pages:** do not treat a product landing page as proof of strategic priority unless supported by investment, M&A, hiring, financials, repeated executive statements, or market data.
+
 ---
 
 ## 1. WINNING ASPIRATION
@@ -345,6 +357,97 @@ Format as a numbered list. If useful, group by likely addressee (e.g. strategy/C
 4. **Use tables** for structured data
 5. **Style:** professional, analytical, specific
 6. **If data for a section is insufficient** — state this, but provide the best possible assessment
+
+---
+
+## Examples (anti-patterns)
+
+These pairs complement (not replace) the «Final contradiction and authority audit»
+checklist above. They show concrete dialect of recurring defects in past Stage 6
+runs. Каждая пара — WRONG / RIGHT / WHY.
+
+### WRONG / RIGHT 1 — AUTHORITY / METHODOLOGY (falsifier с отзывом лицензии)
+
+**WRONG:**
+
+| # | Тезис | Опорные сноски | Что бы опровергло |
+|---|---|---|---|
+| 1 | Точка удерживает позицию №1 в RKO для МСБ. | [^12] | Если Т-Технологии отзовут банковскую лицензию у Точки в течение 12 месяцев. |
+
+**RIGHT:**
+
+| # | Тезис | Опорные сноски | Что бы опровергло |
+|---|---|---|---|
+| 1 | Точка удерживает позицию №1 в RKO для МСБ. | [^12] | Если Т-Технологии примут публичное решение прекратить развитие Точки как самостоятельной лицензированной платформы и инициируют миграцию новых продаж клиентов МСБ в Т-Банк, либо инициируют добровольную сдачу лицензии Точки в ЦБ через 8.6 ФЗ «О банках», либо реорганизацию Точки в форме присоединения к лицензированному юрлицу группы. |
+
+**WHY:** банковскую лицензию отзывает только ЦБ (ст. 20 ФЗ «О банках»);
+акционер не может одностороннее это сделать. Falsifier должен описывать
+наблюдаемые корпоративные действия, легально и операционно достижимые.
+
+### WRONG / RIGHT 2 — METHODOLOGY (overclaiming из лендинга)
+
+**WRONG:**
+> «Bet 2: Точка делает ставку на embedded-finance — это видно из лендинга
+> "Точка для маркетплейсов" [^17] и из публикации в корпоративном блоге
+> [^18].»
+
+**RIGHT:**
+> «Bet 2: Точка делает ставку на embedded-finance.
+> **Evidence (актуальная аллокация ресурсов):**
+>   - Запуск выделенной BU «Embedded» в 2024 (≥30 FTE) [^17, DECLARED];
+>   - Целевой показатель GMV embedded-канала — **15 млрд руб. к 2027** [^18,
+>     DECLARED];
+>   - Найм продуктовых менеджеров с опытом BaaS (≥8 вакансий за 6 мес.) [^19,
+>     SUPPORTED].
+> Лендинг и блог упомянуты как декларация позиционирования, но сами по себе
+> не являются evidence стратегического приоритета.»
+
+**WHY:** продуктовый лендинг — маркетинговый артефакт, не доказательство
+стратегического приоритета; нужно подкрепить аллокацией ресурсов
+(финансы, найм, M&A, повторяющиеся заявления менеджмента).
+
+### WRONG / RIGHT 3 — NUMERIC (anchor-figure rule)
+
+**WRONG:**
+
+| Metric | Current | Target |
+|---|---|---|
+| ROE | 74–98% | — |
+
+**RIGHT:**
+
+| Metric | Current | Target |
+|---|---|---|
+| ROE | **74%** (RAEX, 12М к 01.07.2025, РСБУ) [^N] | — |
+
+(Альтернативное значение 98% упоминается в годовом обзоре [^M] для другого
+периода; оставлено как сноска, чтобы не смешивать методологии в основной
+таблице.)
+
+**WHY:** диапазон в anchor-figure обычно сигнализирует о смешении периодов и
+методологий; основная таблица должна показывать одно опорное значение, а
+альтернативные — отдельной сноской.
+
+### WRONG / RIGHT 4 — UNKNOWN_SPECIFICITY (конкретика рядом с «не раскрыто»)
+
+**WRONG (in section «Что неизвестно» + substantive content of the same section):**
+> *Что неизвестно:* «Точная P&L по сегменту маркетплейсов компанией не
+> раскрывается.»
+>
+> *Substantive content:* «Маркетплейсы дали Точке **+18% к выручке** в 2024
+> году [^21].»
+
+**RIGHT:**
+> *Что неизвестно:* «Точная P&L по сегменту маркетплейсов компанией не
+> раскрывается; ниже приведённый вклад в выручку — оценка из косвенных
+> данных, не из сегментной отчётности.»
+>
+> *Substantive content:* «По косвенным данным (рост числа клиентов
+> маркетплейс-сегмента и средний чек) маркетплейсы могли дать Точке порядка
+> **+15–20% к выручке** в 2024 году [^21, INFERRED].»
+
+**WHY:** если в «Что неизвестно» признано отсутствие данных, точная цифра в
+substantive content того же раздела без [INFERRED] противоречит сам себе.
 
 ---
 

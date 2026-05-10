@@ -1,0 +1,13 @@
+{
+  "stage": "stage_3",
+  "case_description": "Catalytic People и Invest Finance LLC описаны как две разные сущности (СП и управленческий холдинг), хотя по фактической ЕГРЮЛ-выписке Точки это одно и то же юрлицо (Catalytic People было переименовано в Invest Finance LLC). Класс ENTITY — двоение юр. лиц.",
+  "expected_issues": [
+    {
+      "rule_id": "ENTITY_001",
+      "rule_family": "ENTITY",
+      "severity": "high",
+      "summary": "Catalytic People и Invest Finance LLC выступают под двумя разными ролями (СП и управленческий холдинг), хотя могут быть alias-ами одного юрлица. Требуется явное указание alias или раздельных корпоративных идентификаторов (ОГРН/ИНН).",
+      "quote": "Catalytic People — совместное предприятие ... Invest Finance LLC — единый управленческий холдинг группы"
+    }
+  ]
+}
