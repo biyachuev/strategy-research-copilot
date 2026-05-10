@@ -1,5 +1,16 @@
 # Consistency Guards — Proposal & Requirements
 
+## Roadmap (rev. 5.3)
+
+| Phase | Status | Anchor |
+|---|---|---|
+| Phase 1-4 + 4.1.5 | done (commits referenced in `.ai-sessions.md`) | [Phase 4 plan](#phase-4--m1-структурный-json-для-stage-3--обновлённый-план) · [Phase 4.1.5 plan](#phase-415--3a-payload-persistence-next-concrete-change-after-phase-4) |
+| Phase 4 calibration (rev. 5.3) | done — T33-T34 closed; T35-T37 decided as paused/blocked/recommended | [Phase 4 prod calibration findings](#phase-4-prod-calibration-findings-rev-53-2026-05-10) |
+| Phase 4.5 | deferred (T35: superseded scope, при возврате — переоформить как «prose contradiction detector») | [Phase 4.5 — deterministic «no prose-only facts» check](#phase-45--deterministic-no-prose-only-facts-check) |
+| Phase 4.6 | blocked by Stage 5 calib runs (T36) | [Phase 4.6 — M1 для Stage 5](#phase-46--m1-для-stage-5-не-блокирует-phase-5) |
+| Phase 5 | open, recommended next (annotation-first per T37; шаблоны кейсов в T38) | [Phase 5 — Stage 8b (auto-patch) — переработанный план](#phase-5--stage-8b-auto-patch--переработанный-план) |
+| Phase 6 | open | [Phase 6 — Stage 8c — без изменений после Phase 4](#phase-6--stage-8c--без-изменений-после-phase-4) |
+
 **Дата:** 2026-05-10 (rev. 5.3 — calibration notes после 3 prod-прогонов Phase 4.1.5 (OZON / МТС Банк / Точка Банк): M1 exact-only зафиксирован как design choice, Phase 4.5 откладывается с переформулировкой scope, Phase 4.6 gated by Stage 5 calib runs, Phase 5 — annotation/markdown-note-first. См. секцию «Phase 4 prod calibration findings (rev. 5.3)». Phase 1-4 + 4.1.5 реализованы; Phase 4.5 / 4.6 / 5 / 6 — open.)
 **Контекст:** анализ артефакта `Runs/Точка Банк/Org Structure (Hypothesis) Точка Банк.md` выявил 8 классов внутренних нестыковок (двоение юр. лиц, сумма долей >100%, double-counting кругов, приписывание акционеру полномочий регулятора и пр.). Cессия Codex параллельно обнаружила тот же класс ошибки в Stage 6 (falsifier про отзыв лицензии «Т-Технологиями»). Текущий пайплайн содержит preflight self-check внутри `prompts/stage_6_strategy_generation.md` (это не отдельный LLM-критик, а silent-аудит внутри того же generation call — фактически реализация M3 в одной стадии), но ни структурного промежуточного представления, ни независимого ревью нет.
 
@@ -975,6 +986,16 @@ deterministic постпроверка отложена.
 переписаны: routing table вместо «четырёх веток», разделение
 JSON-level / markdown-only patches, более консервативная M1 политика.
 
+**Default route per T37 — `markdown_note`; `m1_json_patch` остаётся
+rare path.** На 3 prod-прогонах Phase 4.1.5 (OZON / МТС Банк / Точка Банк)
+ни одного T20-safe кейса для JSON-level патча не встретилось: M1 дал
+0 blocking findings во всех run-ах, а Stage 8a findings (METHODOLOGY
+semantic, UNKNOWN_SPECIFICITY, ENTITY slash-merged) по своей природе
+не патчатся через 3a JSON. Phase 5 проектируется как
+annotation/report-first; routing table в T21 отражает это порядком
+ветвей (markdown-routes сверху, `m1_json_patch` — последним). Готовые
+шаблоны для трёх калибровочных кейсов — в T38.
+
 - **T20. M1-issue patch policy — резко ограничен.** Исходный rev. 5
   T20 предлагал «drop duplicate ENTITY row» автоматически — peer
   review справедливо отверг это: удаление row из `entities[]`
@@ -1018,12 +1039,16 @@ JSON-level / markdown-only patches, более консервативная M1 �
   четыре route, каждый имеет explicit входы / allowed rules /
   verification / skip conditions:
 
+  Порядок ветвей в таблице — порядок default-приоритета (per T37):
+  markdown-routes сверху как доминирующий путь, `m1_json_patch` —
+  последним, как rare path для T20-safe случаев.
+
   | Route | Trigger | Modifies | Allowed rules | Verification | Skip if |
   |---|---|---|---|---|---|
-  | `m1_json_patch` | `source="m1_validator"` + finding eligible per T20 JSON policy | 3a JSON payload + rerender 3b | ENTITY_001 (unref only), METHODOLOGY_001 (empty dup only) | rerun `validate_stage_3_entities`, rerun citation/markdown validation on rendered 3b | finding not eligible, OR `--review-only` |
   | `m1_markdown_note` | `source="m1_validator"` + NUMERIC_001 | markdown artifact only | NUMERIC_001 | rerun `lint_artifact_with_patterns` + Stage 8a re-review | finding not NUMERIC_001 |
   | `regex_markdown_patch` | `source="regex"` + non-empty `suggested_fix` (merged from LLM) | markdown artifact only | any LLM-active rule with regex preflight | rerun regex + Stage 8a re-review | `suggested_fix` пустой (T13: regex-only skip) |
-  | `llm_suggested_patch` | `source="llm"` + non-empty `suggested_fix` | markdown artifact only | any LLM-active rule | rerun Stage 8a re-review | `suggested_fix` пустой |
+  | `llm_suggested_patch` | `source="llm"` + non-empty `suggested_fix` (включая Stage 8a findings METHODOLOGY semantic / UNKNOWN_SPECIFICITY / ENTITY slash-merged — см. T38) | markdown artifact only | any LLM-active rule | rerun Stage 8a re-review | `suggested_fix` пустой |
+  | `m1_json_patch` | `source="m1_validator"` + finding eligible per T20 JSON policy (rare; на 3 prod-прогонах не встречалось) | 3a JSON payload + rerender 3b | ENTITY_001 (unref only), METHODOLOGY_001 (empty dup only) | rerun `validate_stage_3_entities`, rerun citation/markdown validation on rendered 3b | finding not eligible, OR `--review-only` |
 
   Routing table — это первичный контракт Phase 5, не свалка веток.
   Любой новый rule_id Phase 5+ должен явно попасть ровно в один
@@ -1034,7 +1059,8 @@ JSON-level / markdown-only patches, более консервативная M1 �
   markdown patch не закрывает M1-проблему, если JSON inconsistency
   осталась; m1_json_patch должен быть строго atomic.
 
-  - **`m1_json_patch` — транзакция all-or-nothing.** Перед началом —
+  - **`m1_json_patch` — транзакция all-or-nothing (invoked rarely:
+    T20-safe cases only).** Перед началом —
     snapshot `(artifact_md, payload_json, sanity_report_md,
     banner_state)` в `_processing/stage_8b_snapshots/{patch_id}/`.
     Цепочка:
@@ -1115,7 +1141,72 @@ JSON-level / markdown-only patches, более консервативная M1 �
   - Тест: cache hit с Phase 2-4 payload не падает при coerce в
     `ConsistencyIssue` (поле просто отсутствует в JSON).
 
+- **T38. Calibration-derived case templates для Phase 5 patcher.** Три
+  шаблона ниже выведены из 3 prod-прогонов Phase 4.1.5 (см. T33-T37 и
+  Phase 4 calibration findings). Они конкретизируют, как именно patcher
+  должен оформлять `markdown_note` для доминирующих Stage 8a-классов
+  на момент калибровки. Каждый шаблон закреплён за route из T21; все
+  три идут через `llm_suggested_patch` (source = Stage 8a LLM), не
+  через `m1_json_patch`.
+
+  - **METHODOLOGY_001 — semantic duplicate (МТС Банк / Точка Банк).**
+    Один и тот же оргблок попал и в `named_leader`, и в
+    `unnamed_leader` с близкими, но НЕ идентичными `unit_name`
+    (например, "Департамент банковской стратегии" vs "Департамент
+    стратегии банковского бизнеса"). M1 это не ловит by design (T34,
+    exact-only).
+    - Route: `llm_suggested_patch`.
+    - Markdown patch: добавить inline warning рядом с дублирующейся
+      строкой: `> ⚠️ Этот оргблок упомянут в обеих категориях
+      (named_leader / unnamed_leader) под близкими названиями —
+      verify источник и при необходимости объедините вручную.`
+    - JSON НЕ трогать: finding из Stage 8a, не из M1; M1 payload
+      корректен по своим инвариантам.
+
+  - **UNKNOWN_SPECIFICITY_001 — prose-contradiction (МТС Банк /
+    Точка Банк).** В одном prose-блоке сосуществуют утверждение
+    «состав СД полностью непубличен» и конкретные числа («9 членов,
+    5 независимых» / «0 независимых»). Доминирующий fail mode на
+    калибровке (2/3 runs).
+    - Route: `llm_suggested_patch`.
+    - Markdown patch: разделить prose на две части —
+      (1) «состав СД не раскрыт публично» оставить как утверждение
+      о публичности; (2) конкретные числа вынести в отдельный
+      sentence/bullet с маркером `[INFERRED]: N — требует
+      верификации (источник косвенный, см. footnote …)`.
+    - JSON НЕ трогать: prose уровень рендеринга 3b, в JSON-payload
+      эти числа могут законно присутствовать как sourced/partial/gap
+      context (через row-level evidence + `metadata.notes`); расширения
+      schema под `is_inferred` для Stage 3 нет.
+
+  - **ENTITY_001 — slash-merged row label (OZON case).** В таблице
+    рендеринга 3b встречается row, в котором два юрлица слиты в одну
+    ячейку (например, "Ozon Fintech / Ozon Bank"). M1 этот случай не
+    видел (в JSON entities[] записи раздельные); проблема возникает
+    на этапе рендеринга 3b.
+    - Route: `llm_suggested_patch`.
+    - Markdown patch: добавить inline warning под таблицей: `> ⚠️
+      Возможно слияние двух юрлиц в одной строке — рекомендуется
+      разбить на отдельные rows (Ozon Fintech и Ozon Bank).`;
+      опционально — если patcher уверен в split — предложить две
+      раздельные rows как diff (но не применять автоматически без
+      manual review).
+    - JSON НЕ трогать: источник проблемы в рендеринге 3b, не в 3a
+      payload.
+
+  Шаблоны — стартовая база; новые калибровочные кейсы (Stage 5
+  prod-прогоны, Phase 4.6) добавляются как T38.x по тому же формату
+  (Route / Markdown patch / Что НЕ трогать).
+
 ### Phase 4.6 — M1 для Stage 5 (НЕ блокирует Phase 5)
+
+> **Numbering note (rev. 5.3):** исходно этот блок имел теги T25-T28
+> (rev. 5), что коллидировало с Phase 5 / T25 `post_patch_status`
+> (rev. 5.2). В rev. 5.3 теги перенумерованы → **T39-T42** (Phase 5 /
+> T25 — канонический). Старая нумерация T25-T28 НЕ используется ни в
+> одном внешнем артефакте кроме исторических commit messages
+> (`6012624` Phase 4 implementation), на которые ссылок из живого
+> кода/тестов нет.
 
 Peer review: Phase 4.6 — это отдельная архитектурная работа уровня
 Phase 4, а не «хвостик» Phase 5. Stage 8b/Phase 5 НЕ должен ждать
@@ -1128,26 +1219,26 @@ M1 для Stage 5 — Phase 5 работает на тех findings, котор�
 Phase 4». После реализации Phase 4 паттерн стабилизировался; что
 переносится в Stage 5:
 
-- **T25. Архитектурный паттерн остаётся:** `5a (LLM → JSON) →
+- **T39. Архитектурный паттерн остаётся:** `5a (LLM → JSON) →
   parse_and_validate_schema → validate_stage_5_facts → retry × N →
   5b (LLM → markdown)`. MAX_STAGE_5A_RETRIES = 2 по аналогии.
   Stage 5 возвращает `(Path, M1ValidationOutcome)` — orchestrator
   передаёт `precomputed_issues` в Stage 8a unchanged.
-- **T26. Stage 5 schema отличается** — фокус на `facts[]`/`figures[]`,
+- **T40. Stage 5 schema отличается** — фокус на `facts[]`/`figures[]`,
   не на `entities[]`. Но invariants переносятся:
   - globally-unique IDs (`fact_id`, `figure_id`);
   - `evidence_quote ≥ 10 chars` + `source_file` per row;
   - `data_completeness` + `notes` на metadata уровне;
   - row-level `is_inferred: bool` (аналог `is_partial`) для меток
     [INFERRED]/косвенных выводов.
-- **T27. Domain checks для Stage 5** — другие, чем для Stage 3:
+- **T41. Domain checks для Stage 5** — другие, чем для Stage 3:
   - NUMERIC: единицы измерения консистентны (млрд руб / млн руб
     не смешаны в одной таблице);
   - METHODOLOGY: разные базы сравнения (по чистой прибыли vs по
     выручке) явно маркированы;
   - CITATION: footnote-target существует в materials (детерминированно
     через `validate_citation_artifact` — уже есть в коде).
-- **T28. Решение запускать Phase 4.6 — после 2-3 prod-прогонов
+- **T42. Решение запускать Phase 4.6 — после 2-3 prod-прогонов
   Phase 4.** Если M1 на Stage 3 даёт мало false-positive и
   retry-loop сходится за ≤ 2 попытки, Phase 4.6 запускается. Если
   калибровка показывает проблемы (например, ENTITY_001 retry часто
