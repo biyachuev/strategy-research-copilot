@@ -613,6 +613,7 @@ def _post_patch_verify(
     *,
     stage_id: str,
     artifact_path: Path,
+    original_text: str,
     patched_text: str,
     args: Namespace,
     logger: logging.Logger,
@@ -638,16 +639,29 @@ def _post_patch_verify(
 
     artifact_path.write_text(patched_text, encoding="utf-8")
 
-    # 1. Citation validation — annotation insertions must not break the
-    # footnote graph (the patcher uses blockquote-style notes, but a
-    # regression here would still surface, e.g. if a future template
-    # introduces a stray ``[^N]`` token).
-    ok, citation_issues = validate_citation_artifact(
-        patched_text,
-        require_footnotes=False,
+    # 1. Citation regression check — pre vs post comparison, NOT an
+    # absolute "no issues at all" check. Phase 5 calibration on the
+    # OZON prod artifact surfaced the original ABSOLUTE check as a
+    # false positive: Stage 3 output frequently leaves footnotes with
+    # incomplete metadata (missing markdown filename / page locator),
+    # and Stage 8b's annotation insertions don't and shouldn't touch
+    # the footnote graph. The patcher's responsibility is "don't make
+    # citations WORSE"; it is not the citation linter for upstream
+    # Stage 3 data quality. Rolling back on pre-existing issues makes
+    # apply-mode effectively unusable on prod artifacts.
+    _, pre_citation_issues = validate_citation_artifact(
+        original_text, require_footnotes=False
     )
-    if not ok and citation_issues:
-        return False, "citation_regression: " + "; ".join(citation_issues[:3])
+    _, post_citation_issues = validate_citation_artifact(
+        patched_text, require_footnotes=False
+    )
+    new_citation_issues = sorted(
+        set(post_citation_issues) - set(pre_citation_issues)
+    )
+    if new_citation_issues:
+        return False, (
+            "citation_regression: " + "; ".join(new_citation_issues[:3])
+        )
 
     # 2. Regex lint on the patched markdown — picks up the case where
     # the inserted annotation itself happens to match a forbidden
@@ -912,9 +926,19 @@ def run_consistency_patcher(
         patched_full = patched_stripped
 
     original_high = review_result.counts.get("high", 0)
+    # Pre-patch view used by the citation pre/post comparison: same banner
+    # context as `patched_full` so the diff isolates patcher-introduced
+    # changes rather than banner artefacts.
+    if has_high and not accept_high:
+        original_full = apply_warning_banner(
+            stripped_text, review_result, language
+        )
+    else:
+        original_full = stripped_text
     passed, reason = _post_patch_verify(
         stage_id=stage_id,
         artifact_path=artifact_path,
+        original_text=original_full,
         patched_text=patched_full,
         args=args,
         logger=logger,

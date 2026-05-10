@@ -3673,3 +3673,116 @@ def test_phase5_review1_apply_patches_in_run_args_fields() -> None:
     import core_support  # noqa: E402
 
     assert "apply_patches" in core_support._RUN_ARGS_FIELDS
+
+
+# ── Phase 5 / T44 — apply-mode calibration: citation pre/post comparison ───
+
+
+def test_phase5_t44_apply_tolerates_preexisting_citation_issues(
+    tmp_path: Path,
+) -> None:
+    """T44 — Phase 5 apply-mode calibration on the OZON prod artifact
+    surfaced a false-positive rollback: ``validate_citation_artifact``
+    flagged 12 footnote-metadata problems that were ALREADY PRESENT
+    pre-patch (typical Stage 3 output), but the absolute-tolerance check
+    treated them as a regression and rolled back every annotation.
+
+    The fix is a pre/post set comparison — only NEW citation issues
+    introduced by the patcher trigger rollback. Pre-existing Stage 3
+    data-quality issues are upstream and out of scope for Stage 8b.
+
+    Reproduction: an artifact with a footnote missing its markdown
+    filename (canonical pre-existing Stage 3 problem) + an LLM-route
+    annotation. The chain must succeed, marking the issue as
+    ``markdown_annotated`` rather than rolling back to ``patch_rejected``.
+    """
+
+    artifact = tmp_path / "art.md"
+    body = (
+        "# fragment\n\n"
+        "Утверждение требует уточнения. [^1]\n\n"
+        "[^1]: только пояснительный текст без файла-источника.\n"
+    )
+    artifact.write_text(body, encoding="utf-8")
+    issue = stages_review.ConsistencyIssue(
+        rule_id="METHODOLOGY_001",
+        rule_family="METHODOLOGY",
+        severity="medium",
+        quote="Утверждение требует уточнения. [^1]",
+        issue="dup",
+        suggested_fix="Verify source manually.",
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+    args = _phase5_review_args(tmp_path, language="ru", apply_patches=True)
+
+    outcome = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=_phase5_make_result([issue]),
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+        call_claude_fn=_phase5_passing_review_response,
+    )
+    assert outcome.status == "applied", (
+        f"expected applied (pre-existing citation problems must not roll "
+        f"back), got {outcome.status!r}; decisions={outcome.decisions}"
+    )
+    assert outcome.decisions[0].status == stages_review.POST_PATCH_STATUS_MARKDOWN_ANNOTATED
+    # Annotation visible on disk.
+    assert "Verify source manually" in artifact.read_text(encoding="utf-8")
+
+
+def test_phase5_t44_apply_rolls_back_on_patcher_introduced_citation_issue(
+    tmp_path: Path,
+) -> None:
+    """T44 — the pre/post comparison still rolls back when the patcher
+    ACTUALLY introduces a NEW citation problem. Constructed via an LLM
+    ``suggested_fix`` that contains a stray ``[^99]`` orphan footnote
+    reference; the inserted annotation creates a footnote ref that has
+    no matching definition — exactly the regression class the citation
+    check should keep catching.
+    """
+
+    artifact = tmp_path / "art.md"
+    body = (
+        "# fragment\n\n"
+        "Утверждение требует уточнения. [^1]\n\n"
+        "[^1]: `file.md`, стр. 1.\n"
+    )
+    artifact.write_text(body, encoding="utf-8")
+    issue = stages_review.ConsistencyIssue(
+        rule_id="METHODOLOGY_001",
+        rule_family="METHODOLOGY",
+        severity="medium",
+        quote="Утверждение требует уточнения. [^1]",
+        issue="dup",
+        # Stray [^99] footnote ref injected by a hypothetical LLM —
+        # patcher cannot tell it's bogus pre-apply, but the citation
+        # check catches it post-apply (orphan reference).
+        suggested_fix="Verify source manually — see [^99] for details.",
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+    args = _phase5_review_args(tmp_path, language="ru", apply_patches=True)
+    original_bytes = artifact.read_bytes()
+
+    outcome = stages_patch.run_consistency_patcher(
+        stage_id="stage_3",
+        artifact_path=artifact,
+        review_result=_phase5_make_result([issue]),
+        args=args,
+        logger=_silent_review_logger(),
+        prompts_dir=PROMPTS_DIR,
+        rule_packs_dir=RULE_PACKS_DIR,
+        glossary_path=GLOSSARY_PATH,
+        call_claude_fn=_phase5_passing_review_response,
+    )
+    assert outcome.status == "applied_with_rejections"
+    d = outcome.decisions[0]
+    assert d.status == stages_review.POST_PATCH_STATUS_PATCH_REJECTED
+    assert "citation_regression" in d.reason
+    assert "[^99]" in d.reason or "99" in d.reason
+    # Snapshot rollback: artifact byte-identical to pre-apply.
+    assert artifact.read_bytes() == original_bytes
