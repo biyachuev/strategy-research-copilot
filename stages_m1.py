@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable
 
 from stages_review import (
@@ -183,6 +183,18 @@ def render_blocking_feedback(outcome: M1ValidationOutcome) -> str:
 
 
 # ── helper conversions ───────────────────────────────────────────────────────
+
+
+def m1_findings_to_dicts(
+    outcome: M1ValidationOutcome,
+) -> list[dict]:
+    """Serialize ``M1ValidationOutcome.findings`` to JSON-ready dicts.
+
+    Used by Stage 3 retry-exhaust persistence (Phase 4.1.5 / T24) to write
+    a ``findings.json`` sidecar next to the failing payload.
+    """
+
+    return [asdict(f) for f in outcome.findings]
 
 
 def m1_findings_to_issues(

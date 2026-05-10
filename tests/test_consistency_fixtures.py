@@ -2536,3 +2536,231 @@ def test_stage_3_schema_failure_retry_then_succeeds(
     assert result is not None
     assert call_count["3a"] == 2
     assert call_count["3b"] == 1
+
+
+# ── Phase 4.1.5 / T24 — 3a payload persistence ──────────────────────────────
+
+
+def _stage_3_args(tmp_path: Path) -> argparse.Namespace:
+    """Common Stage 3 Namespace builder for Phase 4.1.5 persistence tests."""
+
+    args = argparse.Namespace(
+        company="TestCo",
+        parent_company=None,
+        context=None,
+        workdir=tmp_path,
+        processing_dir=tmp_path / "_processing",
+        rule_packs_dir=RULE_PACKS_DIR,
+        language="en",
+        quality="optimal",
+        model=None,
+        timeout=60,
+        max_context_chars=stages_mod.MAX_CONTEXT_CHARS,
+        chunk_size=stages_mod.CHUNK_SIZE,
+        pass1_workers=1,
+        debug=False,
+    )
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "company.md").write_text("Some content", encoding="utf-8")
+    return args
+
+
+def test_stage_3_payload_persisted_on_happy_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 4.1.5 / T24 — happy path: stage_3_payload.json contains the
+    payload that fed 3b, failed_attempts/ is absent (or empty).
+    """
+
+    payload = _phase4_payload("shareholders_sum_over_100")
+    payload["shareholders"][2]["share_pct"] = 5.0  # 60+35+5=100 → no findings
+
+    args = _stage_3_args(tmp_path)
+    monkeypatch.setattr(stages_mod, "call_claude", _mock_3a_then_3b(payload))
+    monkeypatch.setattr(stages_mod, "call_claude_with_files", _mock_3a_then_3b(payload))
+    monkeypatch.setattr(stages_mod, "estimate_text_size", lambda files: 100)
+
+    result = stages_mod.stage_3_org_structure(args, _silent_review_logger(), PROMPTS_DIR)
+    assert result is not None
+
+    payload_path = args.processing_dir / "stage_3_payload.json"
+    assert payload_path.exists()
+    persisted = json.loads(payload_path.read_text(encoding="utf-8"))
+    assert persisted == payload
+
+    failed_dir = args.processing_dir / "stage_3_failed_attempts"
+    assert not failed_dir.exists() or not any(failed_dir.iterdir())
+
+
+def test_stage_3_failed_attempts_cleared_on_each_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 4.1.5 / T24 — failed_attempts/ from a previous run is removed
+    at the start of every Stage 3 run, even when this run succeeds.
+    """
+
+    args = _stage_3_args(tmp_path)
+    stale_dir = args.processing_dir / "stage_3_failed_attempts"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    (stale_dir / "1.txt").write_text("stale unparseable", encoding="utf-8")
+    (stale_dir / "2.json").write_text("{\"stale\": true}", encoding="utf-8")
+    stale_payload = args.processing_dir / "stage_3_payload.json"
+    stale_payload.write_text("{\"stale\": true}", encoding="utf-8")
+
+    payload = _phase4_payload("shareholders_sum_over_100")
+    payload["shareholders"][2]["share_pct"] = 5.0
+    monkeypatch.setattr(stages_mod, "call_claude", _mock_3a_then_3b(payload))
+    monkeypatch.setattr(stages_mod, "call_claude_with_files", _mock_3a_then_3b(payload))
+    monkeypatch.setattr(stages_mod, "estimate_text_size", lambda files: 100)
+
+    result = stages_mod.stage_3_org_structure(args, _silent_review_logger(), PROMPTS_DIR)
+    assert result is not None
+
+    assert not (stale_dir / "1.txt").exists()
+    assert not (stale_dir / "2.json").exists()
+    persisted = json.loads(stale_payload.read_text(encoding="utf-8"))
+    assert persisted == payload
+
+
+def test_stage_3_retry_to_success_clears_intermediate_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 4.1.5 / T24 — first attempt schema-fails, second succeeds:
+    payload is persisted; failed_attempts/ stays empty (intermediate
+    failures of a successful run are NOT dumped, per T24).
+    """
+
+    good_payload = _phase4_payload("shareholders_sum_over_100")
+    good_payload["shareholders"][2]["share_pct"] = 5.0
+
+    call_count = {"3a": 0}
+
+    def mock(prompt: str, *a, **kw) -> str:
+        if "Validated 3a JSON Payload" in prompt or "Render the final Stage 3" in prompt:
+            return "# Org Structure\n\n3b mocked"
+        call_count["3a"] += 1
+        if call_count["3a"] == 1:
+            return "this is not JSON at all"
+        return "```json\n" + json.dumps(good_payload) + "\n```"
+
+    args = _stage_3_args(tmp_path)
+    monkeypatch.setattr(stages_mod, "call_claude", mock)
+    monkeypatch.setattr(stages_mod, "call_claude_with_files", mock)
+    monkeypatch.setattr(stages_mod, "estimate_text_size", lambda files: 100)
+
+    result = stages_mod.stage_3_org_structure(args, _silent_review_logger(), PROMPTS_DIR)
+    assert result is not None
+
+    payload_path = args.processing_dir / "stage_3_payload.json"
+    assert payload_path.exists()
+    assert json.loads(payload_path.read_text(encoding="utf-8")) == good_payload
+
+    failed_dir = args.processing_dir / "stage_3_failed_attempts"
+    assert not failed_dir.exists() or not any(failed_dir.iterdir())
+
+
+def test_stage_3_retry_exhaust_unparseable_dumps_txt_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 4.1.5 / T24 — both attempts return unparseable garbage; on
+    exhaust, failed_attempts/ contains 2 .txt files, stage_3_payload.json
+    is absent (deleted at run start, never rewritten).
+    """
+
+    def mock(prompt: str, *a, **kw) -> str:
+        if "Validated 3a JSON Payload" in prompt or "Render the final Stage 3" in prompt:
+            return "# would-be markdown"
+        return "this is not JSON at all"
+
+    args = _stage_3_args(tmp_path)
+    payload_path = args.processing_dir / "stage_3_payload.json"
+    payload_path.write_text("{\"stale\": true}", encoding="utf-8")
+
+    monkeypatch.setattr(stages_mod, "call_claude", mock)
+    monkeypatch.setattr(stages_mod, "call_claude_with_files", mock)
+    monkeypatch.setattr(stages_mod, "estimate_text_size", lambda files: 100)
+
+    result = stages_mod.stage_3_org_structure(args, _silent_review_logger(), PROMPTS_DIR)
+    assert result is None
+    assert not payload_path.exists()
+
+    failed_dir = args.processing_dir / "stage_3_failed_attempts"
+    assert failed_dir.is_dir()
+    files = sorted(p.name for p in failed_dir.iterdir())
+    assert files == ["1.txt", "2.txt"]
+    for fname in files:
+        assert (failed_dir / fname).read_text(encoding="utf-8") == "this is not JSON at all"
+
+
+def test_stage_3_retry_exhaust_m1_blocking_dumps_findings_sidecars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 4.1.5 / T24 — both attempts produce schema-valid payloads
+    with blocking M1 findings (NUMERIC sum mismatch). On exhaust,
+    failed_attempts/ contains for each attempt: {n}.json + {n}.findings.json.
+    """
+
+    bad_payload = _phase4_payload("shareholders_sum_over_100")  # sum=105 → blocking
+
+    def mock(prompt: str, *a, **kw) -> str:
+        if "Validated 3a JSON Payload" in prompt or "Render the final Stage 3" in prompt:
+            return "# would-be markdown"
+        return "```json\n" + json.dumps(bad_payload) + "\n```"
+
+    args = _stage_3_args(tmp_path)
+    monkeypatch.setattr(stages_mod, "call_claude", mock)
+    monkeypatch.setattr(stages_mod, "call_claude_with_files", mock)
+    monkeypatch.setattr(stages_mod, "estimate_text_size", lambda files: 100)
+
+    result = stages_mod.stage_3_org_structure(args, _silent_review_logger(), PROMPTS_DIR)
+    assert result is None
+
+    failed_dir = args.processing_dir / "stage_3_failed_attempts"
+    assert failed_dir.is_dir()
+    names = sorted(p.name for p in failed_dir.iterdir())
+    assert names == ["1.findings.json", "1.json", "2.findings.json", "2.json"]
+
+    for n in (1, 2):
+        persisted = json.loads((failed_dir / f"{n}.json").read_text(encoding="utf-8"))
+        assert persisted == bad_payload
+        findings = json.loads((failed_dir / f"{n}.findings.json").read_text(encoding="utf-8"))
+        assert isinstance(findings, list) and findings
+        assert any(f["rule_id"] == "NUMERIC_001" and f["blocking"] for f in findings)
+
+    payload_path = args.processing_dir / "stage_3_payload.json"
+    assert not payload_path.exists()
+
+
+def test_stage_3_retry_exhaust_schema_violation_dumps_json_with_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 4.1.5 / T24 — schema-violating but parseable JSON: each
+    failed attempt is persisted as {n}.json + {n}.schema_errors.txt.
+    """
+
+    bad_payload = {"entities": [], "shareholders": []}  # missing executives, ...
+
+    def mock(prompt: str, *a, **kw) -> str:
+        if "Validated 3a JSON Payload" in prompt or "Render the final Stage 3" in prompt:
+            return "# would-be markdown"
+        return "```json\n" + json.dumps(bad_payload) + "\n```"
+
+    args = _stage_3_args(tmp_path)
+    monkeypatch.setattr(stages_mod, "call_claude", mock)
+    monkeypatch.setattr(stages_mod, "call_claude_with_files", mock)
+    monkeypatch.setattr(stages_mod, "estimate_text_size", lambda files: 100)
+
+    result = stages_mod.stage_3_org_structure(args, _silent_review_logger(), PROMPTS_DIR)
+    assert result is None
+
+    failed_dir = args.processing_dir / "stage_3_failed_attempts"
+    names = sorted(p.name for p in failed_dir.iterdir())
+    assert names == [
+        "1.json", "1.schema_errors.txt",
+        "2.json", "2.schema_errors.txt",
+    ]
+    for n in (1, 2):
+        persisted = json.loads((failed_dir / f"{n}.json").read_text(encoding="utf-8"))
+        assert persisted == bad_payload
+        errors_text = (failed_dir / f"{n}.schema_errors.txt").read_text(encoding="utf-8")
+        assert errors_text.strip(), "schema_errors.txt must not be empty"

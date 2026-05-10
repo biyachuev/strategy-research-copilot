@@ -2545,11 +2545,17 @@ def _stage_3a_payload(
     *,
     materials: list[Path],
     prompt_3a: str,
-) -> dict | None:
-    """Run Stage 3a (LLM → JSON) once. Returns parsed dict on success, or
-    None when Claude returned nothing / non-JSON. Schema violation is NOT
-    a None return — it is a recoverable signal handled by the caller via
-    ``parse_and_validate_schema``.
+) -> tuple[dict | None, str | None]:
+    """Run Stage 3a (LLM → JSON) once.
+
+    Returns ``(parsed, raw)``: ``parsed`` is the JSON object on success
+    (and ``None`` when Claude returned nothing or a non-object); ``raw``
+    is the unparsed model response (or ``None`` when the call yielded
+    no response at all). The caller uses ``raw`` to persist unparseable
+    attempts on retry exhaustion (Phase 4.1.5 / T24).
+
+    Schema violation is NOT a ``parsed=None`` return — that is a
+    recoverable signal handled by the caller via ``parse_and_validate_schema``.
     """
 
     raw = _two_pass_or_direct(
@@ -2569,16 +2575,72 @@ def _stage_3a_payload(
         reduction_task="extract",
     )
     if not raw:
-        return None
+        return None, raw
     parsed = extract_json_from_response(raw)
     if isinstance(parsed, dict):
-        return parsed
+        return parsed, raw
     if logger:
         logger.warning(
             "Stage 3a: model response is not a JSON object (got %s)",
             type(parsed).__name__ if parsed is not None else "None",
         )
-    return None
+    return None, raw
+
+
+def _dump_stage_3_failed_attempts(
+    target_dir: Path,
+    attempts: list[dict],
+    logger: logging.Logger,
+) -> None:
+    """Persist all retry attempts under ``_processing/stage_3_failed_attempts/``
+    when the 3a → validator loop exhausts without a clean payload (T24).
+
+    Per-attempt file layout (``{n}`` is 1-based attempt index):
+
+    * unparseable raw response → ``{n}.txt`` (raw text).
+    * schema-violating but parseable JSON → ``{n}.json`` (parsed dict)
+      plus ``{n}.schema_errors.txt`` (one error per line).
+    * schema-valid + blocking M1 finding → ``{n}.json`` (parsed dict)
+      plus ``{n}.findings.json`` (M1 findings as a list of dicts).
+
+    Caller is expected to have cleared ``target_dir`` at the start of
+    the stage run; this function only writes.
+    """
+
+    if not attempts:
+        return
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for idx, entry in enumerate(attempts, start=1):
+        kind = entry.get("kind")
+        if kind == "unparseable":
+            (target_dir / f"{idx}.txt").write_text(
+                entry.get("raw") or "",
+                encoding="utf-8",
+            )
+        elif kind == "schema_fail":
+            (target_dir / f"{idx}.json").write_text(
+                json.dumps(entry["payload"], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            errors = entry.get("schema_errors") or []
+            (target_dir / f"{idx}.schema_errors.txt").write_text(
+                "\n".join(errors),
+                encoding="utf-8",
+            )
+        elif kind == "blocking_findings":
+            (target_dir / f"{idx}.json").write_text(
+                json.dumps(entry["payload"], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            (target_dir / f"{idx}.findings.json").write_text(
+                json.dumps(entry.get("findings") or [], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        else:
+            logger.warning(
+                "Stage 3: unknown failed-attempt kind %r at index %d; skipping",
+                kind, idx,
+            )
 
 
 def stage_3_org_structure(args: Namespace, logger: logging.Logger, prompts_dir: Path):
@@ -2612,6 +2674,34 @@ def stage_3_org_structure(args: Namespace, logger: logging.Logger, prompts_dir: 
     lang_instr = lang_suffix(args.language)
     output_path = args.workdir / f"Org Structure (Hypothesis) {args.company}.md"
 
+    # Phase 4.1.5 / T24 — observability slice.
+    #
+    # `stage_3_payload.json` is the last schema-valid 3a payload that fed
+    # 3b. We delete it (and the failed-attempts cache) at the start of
+    # every Stage 3 run, and only rewrite payload after a successful 3b.
+    # This guarantees the FORWARD direction `payload exists → its content
+    # is the JSON that produced the current artifact`, which is what
+    # Phase 5 patcher needs.
+    #
+    # The reverse direction (`artifact exists → payload exists`) is NOT
+    # guaranteed: a kill between the two write_text calls below leaves an
+    # artifact without a matching payload. Phase 4.1.5 is observability,
+    # not a transaction — Phase 5 will add explicit snapshots
+    # (`_processing/stage_8b_snapshots/`, proposal T22) when atomicity
+    # actually matters.
+    #
+    # Failed-attempts cache is dumped only if the 3a → validator loop
+    # exhausts without a clean payload (T4/T12).
+    processing_dir: Path = args.processing_dir
+    processing_dir.mkdir(parents=True, exist_ok=True)
+    payload_path = processing_dir / "stage_3_payload.json"
+    failed_attempts_dir = processing_dir / "stage_3_failed_attempts"
+    if failed_attempts_dir.exists():
+        shutil.rmtree(failed_attempts_dir)
+    if payload_path.exists():
+        payload_path.unlink()
+    failed_attempts: list[dict] = []
+
     # Rule pack for the M1 validator (needs ENTITY_001 / NUMERIC_001 /
     # METHODOLOGY_001 severities). Setup failure here → stage fails.
     try:
@@ -2641,10 +2731,11 @@ def stage_3_org_structure(args: Namespace, logger: logging.Logger, prompts_dir: 
             else base_prompt_3a + "\n\n## Retry feedback\n\n" + feedback_block
         )
         logger.info("Stage 3a: attempt %d/%d", attempt, MAX_STAGE_3A_RETRIES)
-        candidate = _stage_3a_payload(
+        candidate, raw_response = _stage_3a_payload(
             args, logger, materials=materials, prompt_3a=prompt_3a,
         )
         if candidate is None:
+            failed_attempts.append({"kind": "unparseable", "raw": raw_response})
             feedback_block = (
                 "Your previous response did not contain a parseable JSON "
                 "object. Return exactly one fenced JSON block matching the "
@@ -2661,6 +2752,11 @@ def stage_3_org_structure(args: Namespace, logger: logging.Logger, prompts_dir: 
                 attempt,
                 len(schema_res.errors),
             )
+            failed_attempts.append({
+                "kind": "schema_fail",
+                "payload": candidate,
+                "schema_errors": list(schema_res.errors),
+            })
             feedback_block = schema_res.feedback
             continue
 
@@ -2681,6 +2777,11 @@ def stage_3_org_structure(args: Namespace, logger: logging.Logger, prompts_dir: 
                 attempt,
                 len(outcome.blocking_findings),
             )
+            failed_attempts.append({
+                "kind": "blocking_findings",
+                "payload": candidate,
+                "findings": stages_m1.m1_findings_to_dicts(outcome),
+            })
             feedback_block = stages_m1.render_blocking_feedback(outcome)
             last_outcome = outcome
             continue
@@ -2697,6 +2798,7 @@ def stage_3_org_structure(args: Namespace, logger: logging.Logger, prompts_dir: 
             "without a clean JSON payload; failing without artifact.",
             MAX_STAGE_3A_RETRIES,
         )
+        _dump_stage_3_failed_attempts(failed_attempts_dir, failed_attempts, logger)
         return None
 
     # Stage 3b — render markdown from the validated JSON.
@@ -2720,6 +2822,13 @@ def stage_3_org_structure(args: Namespace, logger: logging.Logger, prompts_dir: 
 
     disclaimer = HYPOTHESIS_DISCLAIMER["org_structure"][args.language]
     output_path.write_text(f"{disclaimer}\n\n{markdown}", encoding="utf-8")
+    # Phase 4.1.5 / T24 — persist the 3a payload that fed this artifact.
+    # Written AFTER the artifact: a kill between these two calls leaves
+    # an artifact without a payload (acceptable for observability), but
+    # never the other way around. So `payload_path exists` always
+    # implies its content is the JSON that produced the artifact on
+    # disk — which is the direction Phase 5 patcher relies on.
+    payload_path.write_text(json_text, encoding="utf-8")
     logger.info(f"Org structure saved: {output_path.name}")
     return output_path, last_outcome or stages_m1.M1ValidationOutcome(findings=[])
 
