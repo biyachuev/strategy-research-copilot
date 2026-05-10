@@ -1,6 +1,6 @@
 # Consistency Guards — Proposal & Requirements
 
-**Дата:** 2026-05-10 (rev. 5.2 — уточнения после реализации Phase 4 поверх rev. 4 + два раунда peer-AI review: T20/T22/T23/T24 переписаны, T25 добавлен (post_patch_status в отчёте), T24 поднят в Phase 4.1.5 как первое observability-изменение, m1_json_patch формализован как транзакция all-or-nothing. Phase 1-4 реализованы; Phase 4.1.5 / 4.5 / 4.6 / 5 / 6 — open.)
+**Дата:** 2026-05-10 (rev. 5.3 — calibration notes после 3 prod-прогонов Phase 4.1.5 (OZON / МТС Банк / Точка Банк): M1 exact-only зафиксирован как design choice, Phase 4.5 откладывается с переформулировкой scope, Phase 4.6 gated by Stage 5 calib runs, Phase 5 — annotation/markdown-note-first. См. секцию «Phase 4 prod calibration findings (rev. 5.3)». Phase 1-4 + 4.1.5 реализованы; Phase 4.5 / 4.6 / 5 / 6 — open.)
 **Контекст:** анализ артефакта `Runs/Точка Банк/Org Structure (Hypothesis) Точка Банк.md` выявил 8 классов внутренних нестыковок (двоение юр. лиц, сумма долей >100%, double-counting кругов, приписывание акционеру полномочий регулятора и пр.). Cессия Codex параллельно обнаружила тот же класс ошибки в Stage 6 (falsifier про отзыв лицензии «Т-Технологиями»). Текущий пайплайн содержит preflight self-check внутри `prompts/stage_6_strategy_generation.md` (это не отдельный LLM-критик, а silent-аудит внутри того же generation call — фактически реализация M3 в одной стадии), но ни структурного промежуточного представления, ни независимого ревью нет.
 
 Этот документ фиксирует два самосогласованных варианта реализации защитных мер и рекомендацию.
@@ -812,30 +812,6 @@ T20-T25 ниже формализуют эти три инварианта.
   M1ValidationOutcome) | None`. Orchestrator backward-совместим с
   legacy Path-return (test mocks).
 
-### Phase 4.5 — deterministic "no prose-only facts" check
-
-T2 из rev. 3 был частично закрыт промптом 3b (правило "footnote each
-factual row from a row's `source_file`" + "never invent footnotes for
-rows that do not exist in the JSON"). Phase 4 ограничился промпт-уровнем;
-deterministic постпроверка отложена.
-
-- **T18. Решение Phase 4.5 — после первых 2-3 prod-прогонов.** Если
-  3b модель устойчиво держит контракт (no prose-only entities, no
-  fabricated footnotes), Phase 4.5 отменяется. Если drift замечен —
-  реализация:
-  - парсер markdown извлекает: именованные сущности (по
-    `entities[].legal_name` + `aliases[]`), все `\d+%` числа в
-    таблицах, footnote-имена файлов;
-  - каждый элемент сверяется со списками из 3a JSON;
-  - mismatch — retry 3b с указанием, какие элементы не подкреплены
-    JSON (один retry, не два — 3a уже прошёл валидацию, дешевле
-    починить 3b чем повторно гонять 3a).
-- **T19. Phase 4.5 живёт в `stages.py` рядом с stage_3_org_structure,
-  не в `stages_review.py`.** Это generation guard (по rev. 3 T2), не
-  cleanroom review. `validate_render_against_json(markdown, json)`
-  возвращает `ValidationResult` (аналог `SchemaValidationResult`);
-  caller интерпретирует как retry signal.
-
 ### Phase 4.1.5 — 3a payload persistence (next concrete change after Phase 4)
 
 - **T24. Persist 3a JSON payload — это первое маленькое изменение
@@ -869,7 +845,107 @@ deterministic постпроверка отложена.
   Это **снимает T32**: T32 (recovery cache) поглощается T24 —
   один lifecycle вопрос, не два.
 
+### Phase 4 prod calibration findings (rev. 5.3, 2026-05-10)
+
+После реализации Phase 4 + 4.1.5 проведены три prod-прогона Stage 3
+с `--from-stage 3 --skip-research --skip-search` на копиях `Runs/`:
+**OZON** (21 файл), **МТС Банк** (28 файлов), **Точка Банк**
+(22 файла). Phase 4.1.5 persistence работала корректно: `stage_3_payload.json`
+писался на каждом успехе, `stage_3_failed_attempts/` ни разу не понадобился
+(retry-exhaust не случался). Калибровка дала четыре design decisions,
+которые здесь и фиксируются.
+
+**T33. M1 retry behaviour на prod-данных** (closed):
+- 2/3 runs: 1 attempt, immediate success.
+- 1/3 runs (Точка Банк): attempt 1 schema fail → retry → attempt 2 success.
+  Cached pass-1 chunks → дешёвый retry.
+- 0/3 runs: retry-exhausted (failed_attempts/ не создан).
+- M1 0 blocking findings на всех 3 runs.
+- **Вывод:** retry-loop работает как safety net для редких schema
+  fails. MAX_STAGE_3A_RETRIES = 2 калибровка (Phase 4) подтверждена.
+  Tolerance ±0.5pp NUMERIC_001 на этих данных не активировалась — пока
+  не пересматриваем.
+
+**T34. M1 exact-only — сознательное design choice, не TODO** (closed):
+- METHODOLOGY_001 на МТС Банк / Точка Банк сработал в Stage 8a
+  (LLM cleanroom), но НЕ в M1: один и тот же оргблок попал в
+  `category="named_leader"` и `category="unnamed_leader"`, но с
+  **семантически близкими, но не идентичными** `unit_name` ("Департамент
+  банковской стратегии" vs "Департамент стратегии банковского бизнеса";
+  "Head of Machine Learning" vs "ML / Data Science").
+- Решение: **M1 остаётся exact-match**. Fuzzy match (Levenshtein /
+  token-set ratio) в hard gate даёт неправильный tradeoff — false
+  positive блокирует генерацию 3b и стоит дороже false negative.
+  Семантический overlap — задача Stage 8a (LLM-уровень) и/или
+  Phase 5 patcher с annotation.
+- Не вносить fuzzy normalize в `_normalize_unit_name` в `stages_m1.py`.
+  Текущая нормализация (whitespace + case) — единственно правильная
+  для deterministic M1.
+
+**T35. Phase 4.5 — defer + scope reformulation** (open, paused):
+- Текущая формулировка Phase 4.5 (deterministic prose check для
+  entities/numbers/footnotes против JSON) **не закрывает доминирующий
+  fail mode** на этих 3 runs.
+- Доминирующий класс — `UNKNOWN_SPECIFICITY_001` (2/3 runs):
+  внутри prose сосуществуют утверждение "состав СД полностью
+  непубличен" и конкретные числа "9 членов, 5 независимых" /
+  "0 независимых". Это **prose-contradiction**, а не fabricated
+  footnote и не prose-only entity.
+- "Fabricated footnote" контракт (правило 2 в 3b промпте) на этих
+  данных удерживается — drift не замечен.
+- Решение: Phase 4.5 **остаётся открытой**, но с переоформленным
+  scope. Если делать — то как отдельный «prose contradiction
+  detector» («claim X не раскрыто» рядом с «X = N»), а не как
+  лёгкий хвост Phase 4. Это уже большая фаза с собственным design
+  pass. До тех пор — закрывается Stage 8a.
+
+**T36. Phase 4.6 — gated by Stage 5 calib runs** (open, blocked):
+- Прогоны Phase 4.1.5 останавливались до Stage 5 (`Ctrl+C` после
+  Stage 8a review). Никаких calibration данных по Stage 5 / facts &
+  figures у нас сейчас нет.
+- Решение по Phase 4.6 (M1 для Stage 5) **отложить до 1-2 prod-прогонов
+  Stage 5** — иначе будем угадывать domain rules для финансовых
+  таблиц.
+- Acceptance для запуска Phase 4.6: понять, какие классы ошибок
+  реально появляются на Stage 5 (revenue ≠ sum-of-segments?
+  currency consistency? period alignment?).
+
+**T37. Phase 5 — annotation/markdown-note-first** (open, recommended next):
+- На 3 runs Stage 8a выдал findings, которые **в основном patch'аются
+  как markdown-note**, не как JSON-level patch:
+  - METHODOLOGY_001 (semantic duplicate) → markdown_note ("⚠️ Этот
+    оргблок упомянут в обеих категориях — verify"); JSON patch не
+    делать (M1 exact-only это и не ловит).
+  - UNKNOWN_SPECIFICITY_001 → markdown_note (split prose в "не
+    раскрыто" + "[INFERRED]: N — требует верификации").
+  - ENTITY_001 (OZON, "Ozon Fintech / Ozon Bank" в одной ячейке) —
+    markdown_note ("⚠️ Возможно слияние двух юрлиц"); JSON patch
+    нельзя (M1 не видел этот случай — JSON корректен).
+- Это согласуется с rev. 5.2 T20: «JSON-level patch разрешён ТОЛЬКО
+  когда duplicate entity полностью unreferenced…» — на prod-данных
+  такой safe-case не встречался ни разу. **Default route — markdown_note**,
+  JSON patch остаётся редким исключением.
+- Phase 5 надо проектировать **report/annotation-first**, не
+  «fix everything». T22 transactional `m1_json_patch` остаётся в
+  плане как rare path.
+
+**Из этого следует для приоритизации:**
+- Phase 5 — следующий шаг (рекомендован), но с подтверждённой
+  ориентацией на markdown_note + report-only, не JSON patch.
+- Phase 4.5 — отложить, при возврате — переоформить scope под prose
+  contradiction.
+- Phase 4.6 — заблокирован до Stage 5 calib runs.
+- M1 не расширять fuzzy-логикой.
+
 ### Phase 4.5 — deterministic "no prose-only facts" check
+
+> **Status (rev. 5.3): superseded by T35.** Этот scope (deterministic
+> markdown↔JSON check для entities/numbers/footnotes) на 3 prod-прогонах
+> Phase 4.1.5 не покрыл доминирующий fail mode (`UNKNOWN_SPECIFICITY_001`
+> prose-contradictions). Phase 4.5 deferred; при возврате — переоформить
+> scope как «prose contradiction detector». См. T35 в секции «Phase 4
+> prod calibration findings (rev. 5.3)». T18/T19 ниже сохранены как
+> исходный план для сравнения.
 
 T2 из rev. 3 был частично закрыт промптом 3b (правило "footnote each
 factual row from a row's `source_file`" + "never invent footnotes for
