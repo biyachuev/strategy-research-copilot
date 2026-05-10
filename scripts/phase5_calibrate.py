@@ -106,27 +106,46 @@ def _reconstruct_m1_issues(workdir: Path, stage_id: str, logger: logging.Logger)
     return stages_m1.m1_findings_to_issues(outcome)
 
 
-def _build_args(workdir: Path) -> Namespace:
+def _build_args(
+    workdir: Path,
+    *,
+    apply_patches: bool = False,
+    timeout: int = 300,
+) -> Namespace:
     return Namespace(
         workdir=workdir,
         processing_dir=workdir / "_processing",
         language="ru",
         quality="optimal",
         model=None,
-        timeout=120,
+        # Default 300s — Strategy artifacts (Stage 6, 350-650 lines)
+        # plus the stage_6 rule pack make Stage 8a re-review reliably
+        # exceed the orchestrator default 120s. Override via --timeout.
+        timeout=timeout,
         no_consistency_review=False,
         strict_consistency=False,
         accept_high_severity=False,
         review_stage_5=False,
-        apply_patches=False,
+        apply_patches=apply_patches,
         debug=False,
     )
 
 
-def calibrate(workdir: Path, stage_id: str, logger: logging.Logger) -> dict:
+def calibrate(
+    workdir: Path,
+    stage_id: str,
+    logger: logging.Logger,
+    *,
+    apply_patches: bool = False,
+    timeout: int = 300,
+) -> dict:
     artifact = _find_artifact(workdir, stage_id)
-    logger.info("→ %s :: %s :: artifact=%s", workdir.name, stage_id, artifact.name)
-    args = _build_args(workdir)
+    logger.info(
+        "→ %s :: %s :: artifact=%s :: mode=%s",
+        workdir.name, stage_id, artifact.name,
+        "apply" if apply_patches else "review_only",
+    )
+    args = _build_args(workdir, apply_patches=apply_patches, timeout=timeout)
     precomputed = _reconstruct_m1_issues(workdir, stage_id, logger)
     logger.info("  M1 precomputed: %d issue(s)", len(precomputed))
 
@@ -207,9 +226,28 @@ def main() -> None:
         "--json", action="store_true",
         help="Emit a JSON summary line at the end (machine-readable)",
     )
+    parser.add_argument(
+        "--apply-patches", action="store_true",
+        help=(
+            "Run Stage 8b in apply mode (transactional markdown insertion + "
+            "snapshot + Stage 8a re-review LLM call + rollback on regression). "
+            "Default is review-only — artifact is not mutated."
+        ),
+    )
+    parser.add_argument(
+        "--timeout", type=int, default=300,
+        help="Per-LLM-call timeout in seconds (default 300; raise for very "
+             "large Stage 6 artifacts).",
+    )
     args = parser.parse_args()
     log = _logger()
-    summary = calibrate(args.workdir.resolve(), args.stage, log)
+    summary = calibrate(
+        args.workdir.resolve(),
+        args.stage,
+        log,
+        apply_patches=args.apply_patches,
+        timeout=args.timeout,
+    )
     if args.json:
         print("SUMMARY_JSON " + json.dumps(summary, ensure_ascii=False))
 
