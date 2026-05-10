@@ -1222,6 +1222,40 @@ annotation/report-first; routing table в T21 отражает это поряд
   но снижает signal-to-noise в Sanity Report. Калибровка должна это
   поймать раньше, чем оператор перестанет читать Patch Diff.
 
+- **T44. Operational invariant — Stage 8b validators сравнивают
+  pre-vs-post regression sets, НЕ абсолютное наличие проблем.** Поймано
+  на первом OZON apply прогоне Phase 5 PR-1 (commit `300abe2`):
+  `_post_patch_verify` валидировал patched markdown через
+  `validate_citation_artifact(...)` с критерием «нет issues», но Stage 3
+  прод-артефакты регулярно содержат loose footnote metadata (missing
+  filename / page locator) — pre-existing data-quality, не вина patcher'а.
+  Абсолютный критерий приводил к 100% rollback rate на проде.
+
+  **Правило (применимо ко ВСЕМ будущим Stage 8b validators, включая
+  PR-2 JSON-level):**
+  - Validator вычисляет `pre_set` (на original artifact/payload) и
+    `post_set` (на patched).
+  - Rollback триггерится ТОЛЬКО при непустом `post_set - pre_set` —
+    т.е. patcher ВВЁЛ новую проблему.
+  - Pre-existing issues, унаследованные от upstream stage'ов, — НЕ
+    зона ответственности Stage 8b; они адресуются на уровне Stage 3/5/6.
+
+  **Аналогия с уже существующей high-severity проверкой:** rollback
+  при `new_total_high > original_high_count`, не при `total_high > 0`.
+  Тот же паттерн — Stage 8b отвечает за «не сделать хуже», а не за
+  «починить всё, что нашёл».
+
+  **Реализация в PR-1:** citation pre/post через `set(post_issues) -
+  set(pre_issues)`. Для PR-2 (`m1_json_patch` + payload mutation) тот
+  же контракт: `validate_stage_3_entities` на оригинальном payload →
+  baseline; на patched payload → comparison; rollback только при
+  НОВЫХ findings.
+
+  **Тесты:** `tests/test_consistency_fixtures.py` секция «Phase 5 / T44»
+  фиксирует контракт двумя кейсами: (a) pre-existing citation issues
+  НЕ блокируют apply; (b) patcher-introduced `[^99]` orphan ref всё
+  ещё триггерит rollback.
+
 ### Phase 4.6 — M1 для Stage 5 (НЕ блокирует Phase 5)
 
 > **Numbering note (rev. 5.3):** исходно этот блок имел теги T25-T28
