@@ -1,6 +1,6 @@
 # Consistency Guards — Proposal & Requirements
 
-**Дата:** 2026-05-09 (rev. 2 — учтён фидбек peer-AI)
+**Дата:** 2026-05-10 (rev. 3 — добавлены уточнения после реализации Phase 1+2; см. секцию «Refinements» в конце документа)
 **Контекст:** анализ артефакта `Runs/Точка Банк/Org Structure (Hypothesis) Точка Банк.md` выявил 8 классов внутренних нестыковок (двоение юр. лиц, сумма долей >100%, double-counting кругов, приписывание акционеру полномочий регулятора и пр.). Cессия Codex параллельно обнаружила тот же класс ошибки в Stage 6 (falsifier про отзыв лицензии «Т-Технологиями»). Текущий пайплайн содержит preflight self-check внутри `prompts/stage_6_strategy_generation.md` (это не отдельный LLM-критик, а silent-аудит внутри того же generation call — фактически реализация M3 в одной стадии), но ни структурного промежуточного представления, ни независимого ревью нет.
 
 Этот документ фиксирует два самосогласованных варианта реализации защитных мер и рекомендацию.
@@ -239,3 +239,116 @@
 - Если планируется заменить весь пайплайн на другой подход в обозримом будущем.
 
 В остальных случаях — B.
+
+---
+
+## Refinements after Phase 1+2 implementation (rev. 3, 2026-05-10)
+
+После реализации Phase 1 (commit `3d2e4d6`) и Phase 2 (commit `5db2651`)
+проявились детали интеграции, которых не было в исходном плане. Этот блок
+не переписывает общий проект, а уточняет последующие фазы. Изначальные
+описания фаз выше остаются в силе с поправками ниже.
+
+### Phase 3 — M5-light (regex для Stage 6)
+
+- **Дом кода: `stages_review.py`, не `core_support.py`.** Phase 2 ввёл
+  `run_consistency_review()` как переиспользуемую функцию; M5-light живёт
+  рядом с ней, чтобы severity policy / banner / report формировались
+  централизованно. Новая функция: `lint_artifact_with_patterns(stage_id,
+  artifact_text, rule_pack)`.
+- **Один объединённый Sanity-check Report**, не отдельный M5-отчёт.
+  Issues от regex и LLM мерджатся в один список ДО severity policy.
+- **`ConsistencyIssue.source: "regex" | "llm"`** новое поле; в отчёте
+  колонка/строка `Source: regex` / `Source: llm`. Cache-key Phase 2 не
+  меняется (поле derived from caller, не из cached JSON).
+- **Order of operations в `run_consistency_review`:** load rule pack →
+  если есть pattern-active правила, прогнать regex → если есть LLM-active
+  правила, вызвать `review_artifact()` → merge+dedup → policy/banner/report.
+- **Skip-условие расширяется:** Stage 8a + M5-light пропускается ТОЛЬКО
+  если нет ни pattern-active, ни LLM-active правил (Phase 2 проверял
+  только LLM). Stage 5 (всё пустое) — единственный реальный skip-кейс.
+- **Дедуп по `(rule_id, normalized_quote)`:** regex как primary entry
+  (точный verbatim quote через `re.search().group(0)`), но если у LLM
+  непустой `suggested_fix` — мерджим этот текст в primary. Один issue
+  в отчёте, лучший доступный текст совета.
+- **Severity canonical from rule pack** (наследуется из Phase 2 fix #1).
+  M5-light не присваивает severity; берёт по `rule_id` из rule pack.
+- **Заполняемые `forbidden_pattern` в Phase 3:** AUTHORITY_001 +
+  METHODOLOGY_001 (тот же или близкий regex — falsifier feasibility
+  пересекается с authority). UNKNOWN_SPECIFICITY_001, AUTHORITY_002/003
+  — отложены, regex для них либо хрупкий (UNKNOWN), либо лучше во
+  второй итерации. NUMERIC_001 — закрывается M1 в Phase 4, regex не
+  трогаем.
+- **Никаких новых CLI флагов.** `--no-consistency-review` отключает оба
+  механизма; `--strict-consistency`, `--accept-high-severity` работают
+  одинаково независимо от источника issue.
+- **Estimate: 0.5 → 1 день** (интеграция, дедуп, расширение report,
+  тесты на dedup и pattern-only короткое замыкание).
+
+### Phase 4 — M1 (структурный JSON для Stage 3)
+
+- **T1. Severity ladder применяется и к M1.** Original spec говорил
+  «validator fail → fail stage». Phase 2 ввёл `completed /
+  completed_with_warnings / failed` через `--strict-consistency` /
+  `--accept-high-severity`. M1-validator failures должны попадать в ту
+  же лестницу: например, sum mismatch без оговорки = high severity, но в
+  default mode → banner + completed_with_warnings, а не fatal.
+- **T2. «No prose-only facts» check живёт ВНУТРИ Stage 3, не в
+  `stages_review.py`.** Это retry-логика 3b (если markdown ввёл сущности,
+  которых нет в JSON — повторный вызов 3b). Это не review, это generation
+  guard. `stages_review` остаётся cleanroom-ревью на финальный markdown.
+- **T3. Stage 8a rule pack для stage_3 урезается после Phase 4.**
+  NUMERIC_001 (Stage 3) детерминированно закрыт M1 — Stage 8a не должен
+  его повторно репортить (шум). Решение: у NUMERIC_001 в `stage_3.yaml`
+  очистить `llm_check_prompt` после калибровки M1. Это часть Phase 4
+  acceptance.
+- **T4. Новый failure mode без артефакта.** Если 3a выдал невалидный
+  JSON, валидатор отверг его, и retry не помог — markdown не существует,
+  banner вставлять некуда. Это `failed` без artifact-side effects.
+  Прописать в Stage 3 контракте.
+- **T5. `ConsistencyIssue.source: "regex" | "llm" | "m1_validator"`.**
+  M1-validator issues идут в тот же список, что regex/LLM. Severity
+  policy / banner / report — единый. M1 issues всегда `source: "m1_validator"`.
+
+### Phase 5 — Stage 8b (auto-patch)
+
+- **Post-patch re-validation chain ОБЯЗАТЕЛЬНО включает Stage 8a
+  re-review**, не только citation + markdown + M1. После применения
+  патча нужно перепрогнать review: иначе banner может остаться
+  неактуальным (high issue устранён, banner всё ещё там), либо
+  наоборот патч ввёл новое нарушение, которое banner не отражает.
+  Цикл: review → patch → re-review → banner refresh.
+- **Patch операционно работает на banner-stripped view** артефакта
+  (наследует invariant из Phase 2 fix #2: banner отделён от
+  аналитического содержимого). После патча banner вставляется заново
+  по результатам re-review.
+- **Patch trail: `<Stage> Patch Diff.md`** рядом с артефактом — unified
+  diff + список применённых issue (rule_id, severity, source). Если
+  post-patch validation отвергла патч — фиксируется «patch rejected
+  by post-validation» с причиной.
+- **`suggested_fix` поле теперь основной вход патча.** Phase 3
+  обеспечивает merge regex/LLM (regex-primary + LLM `suggested_fix`),
+  поэтому к Phase 5 у каждого issue будет максимально полезный текст
+  правки. Без Phase 3 merge-логики Phase 5 был бы заметно слабее.
+
+### Phase 6 — Stage 8c (evidence spot-check)
+
+- **`requires_source_check` правил vs реально процитированные
+  источники — явный gap.** ENTITY_001 в `stage_3.yaml` помечен
+  `requires_source_check: true` (планировалась сверка против ЕГРЮЛ),
+  но Stage 8c в original плане подаёт ревьюеру snippets ТОЛЬКО из
+  цитированных footnotes. ЕГРЮЛ-выписка в footnotes стратегии может
+  не быть.
+- **Перед Phase 6 нужно решить по каждому `requires_source_check:
+  true` правилу:** (а) реально ли verifiable из цитированных
+  источников; (б) если нет — снять флаг (правило остаётся cleanroom
+  Stage 8a) или (в) добавить mechanism «найти подходящий источник в
+  корпусе, даже если не процитирован» (расширение скоупа Phase 6).
+- **Текущий список `requires_source_check: true`** (по rule packs Phase
+  1+2): ENTITY_001 (stage_3), CITATION_001 (stage_3), METHODOLOGY_001
+  (stage_5), CITATION_002 (stage_5/6), NUMERIC_002 (stage_6). По
+  каждому пройтись на старте Phase 6.
+- **Phase 6 остаётся опциональной.** Решение запускать — после
+  Phase 3+4 на основе data из реальных прогонов: если Stage 8a даёт
+  много false positives «по факту правды», Phase 6 нужен; если low —
+  можно отложить или отменить.
