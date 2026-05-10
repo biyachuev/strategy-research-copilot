@@ -53,6 +53,7 @@ from stages import (
     stage_6_generate_strategy,
     stage_7_confidence,
 )
+from stages_review import run_consistency_review
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -254,6 +255,37 @@ def parse_args() -> argparse.Namespace:
         help="Override R0 discovery: directly download this PDF URL",
     )
 
+    # ── Stage 8a — Internal Consistency Review (Phase 2) ───────────────────
+    parser.add_argument(
+        "--no-consistency-review",
+        action="store_true",
+        help="Disable Stage 8a cleanroom consistency review entirely (faster drafts)",
+    )
+    parser.add_argument(
+        "--strict-consistency",
+        action="store_true",
+        help=(
+            "Stage 8a: any high-severity issue fails the stage and aborts the run. "
+            "Use for production / CI runs."
+        ),
+    )
+    parser.add_argument(
+        "--accept-high-severity",
+        action="store_true",
+        help=(
+            "Stage 8a: accept high-severity issues without inserting the warning banner. "
+            "Issues are still recorded in the Sanity-check Report."
+        ),
+    )
+    parser.add_argument(
+        "--review-stage-5",
+        action="store_true",
+        help=(
+            "Stage 8a: also review the Facts and Figures artifact (Stage 5). "
+            "Disabled by default — Phase 2 prioritizes Stage 3 and Stage 6."
+        ),
+    )
+
     args = parser.parse_args()
     for field in (
         "timeout",
@@ -267,6 +299,11 @@ def parse_args() -> argparse.Namespace:
     ):
         if getattr(args, field) <= 0:
             parser.error(f"--{field.replace('_', '-')} must be > 0")
+
+    if args.strict_consistency and args.accept_high_severity:
+        parser.error(
+            "--strict-consistency and --accept-high-severity are mutually exclusive"
+        )
     _user_chose_search = args.search_engine is not None
     if args.search_engine is None:
         args.search_engine = "claude" if args.quality == "high" else "ddg"
@@ -296,6 +333,55 @@ def parse_args() -> argparse.Namespace:
     else:
         args.research_dir = args.research_dir.resolve()
     return args
+
+
+# ── Stage 8a helper ───────────────────────────────────────────────────────────
+
+
+def _run_stage_8a_review(
+    *,
+    stage_id: str,
+    stage_number: int,
+    artifact_path: Path,
+    args: argparse.Namespace,
+    logger: logging.Logger,
+    prompts_dir: Path,
+    rule_packs_dir: Path,
+    glossary_path: Path,
+) -> None:
+    """Run Stage 8a after a successful generation stage.
+
+    Aborts the run with sys.exit(1) when the review reports `failed` status:
+      - --strict-consistency and a high-severity issue was found, OR
+      - the cleanroom reviewer call itself failed (network/timeout).
+
+    `completed_with_warnings` is logged but not fatal — the artifact carries
+    a warning banner and the Sanity-check Report sits next to it.
+    """
+
+    outcome = run_consistency_review(
+        stage_id=stage_id,
+        artifact_path=artifact_path,
+        args=args,
+        logger=logger,
+        prompts_dir=prompts_dir,
+        rule_packs_dir=rule_packs_dir,
+        glossary_path=glossary_path,
+    )
+    if outcome.skipped:
+        return
+    if outcome.status == "failed":
+        logger.error(
+            "Stage %d consistency review failed (Stage 8a) — aborting run.",
+            stage_number,
+        )
+        sys.exit(1)
+    if outcome.status == "completed_with_warnings":
+        logger.warning(
+            "Stage %d completed with warnings — see %s for details.",
+            stage_number,
+            outcome.report_path.name if outcome.report_path else "Sanity-check Report",
+        )
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -364,6 +450,8 @@ def main() -> None:
     if not prompts_dir.exists():
         logger.error(f"Prompts directory not found: {prompts_dir}")
         sys.exit(1)
+    rule_packs_dir = script_dir / "rule_packs"
+    glossary_path = prompts_dir / "_glossary_authorities.md"
 
     completed = get_completed_stages(args.processing_dir)
     from_stage = args.from_stage
@@ -429,6 +517,16 @@ def main() -> None:
     if from_stage <= 3 and 3 not in completed:
         result = stage_3_org_structure(args, logger, prompts_dir)
         if result:
+            _run_stage_8a_review(
+                stage_id="stage_3",
+                stage_number=3,
+                artifact_path=result,
+                args=args,
+                logger=logger,
+                prompts_dir=prompts_dir,
+                rule_packs_dir=rule_packs_dir,
+                glossary_path=glossary_path,
+            )
             save_completed_stage(3, args.processing_dir)
         else:
             logger.error("Stage 3 failed")
@@ -453,6 +551,19 @@ def main() -> None:
     if from_stage <= 5 and 5 not in completed:
         result = stage_5_facts_and_figures(args, logger, prompts_dir)
         if result:
+            # Stage 5 review is wired but disabled by default in Phase 2;
+            # opt-in via --review-stage-5 once Stage 5 rule pack is fleshed out.
+            if getattr(args, "review_stage_5", False):
+                _run_stage_8a_review(
+                    stage_id="stage_5",
+                    stage_number=5,
+                    artifact_path=result,
+                    args=args,
+                    logger=logger,
+                    prompts_dir=prompts_dir,
+                    rule_packs_dir=rule_packs_dir,
+                    glossary_path=glossary_path,
+                )
             save_completed_stage(5, args.processing_dir)
         else:
             logger.error("Stage 5 failed")
@@ -464,6 +575,16 @@ def main() -> None:
     if from_stage <= 6 and 6 not in completed:
         result = stage_6_generate_strategy(args, logger, prompts_dir)
         if result:
+            _run_stage_8a_review(
+                stage_id="stage_6",
+                stage_number=6,
+                artifact_path=result,
+                args=args,
+                logger=logger,
+                prompts_dir=prompts_dir,
+                rule_packs_dir=rule_packs_dir,
+                glossary_path=glossary_path,
+            )
             save_completed_stage(6, args.processing_dir)
         else:
             logger.error("Stage 6 failed")

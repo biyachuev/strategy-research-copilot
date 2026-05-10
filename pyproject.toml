@@ -12,7 +12,9 @@ license = { text = "MIT" }
 authors = [
   { name = "Biyachuev" },
 ]
-dependencies = []
+dependencies = [
+  "PyYAML>=6.0",
+]
 
 [project.optional-dependencies]
 ddg = [

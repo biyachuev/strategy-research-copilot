@@ -81,6 +81,10 @@ def make_args():
             ir_domain=None,
             ir_url=None,
             ir_pdf_url=None,
+            no_consistency_review=True,  # tests bypass Stage 8a unless they opt in
+            strict_consistency=False,
+            accept_high_severity=False,
+            review_stage_5=False,
         )
         args.processing_dir.mkdir(parents=True, exist_ok=True)
         return args

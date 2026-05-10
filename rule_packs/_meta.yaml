@@ -33,12 +33,17 @@
 #   METHODOLOGY_*          — методология (сравнение по разной базе и т.п.)
 #   CITATION_*             — несуществующие/несоответствующие footnotes
 
-version: 1
+version: 2
 schema_version: 1
 glossary: prompts/_glossary_authorities.md
 notes: |
-  Phase 1 — каркас. Реальные forbidden_pattern / llm_check_prompt у
-  большинства правил намеренно оставлены пустыми или минимальными —
-  они наполняются в Фазах 2-4 одновременно с подключением Stage 8a и
-  M5-light. Поле id — стабильное; его изменения требуют обновления
-  фикстур в tests/fixtures/consistency/.
+  Phase 2 — Stage 8a активирован. llm_check_prompt заполнен для
+  fixture-covered правил (AUTHORITY_001, ENTITY_001, NUMERIC_001,
+  UNKNOWN_SPECIFICITY_001, METHODOLOGY_001) в stage_3.yaml и
+  stage_6.yaml. Stage 5 в Phase 2 — wired-but-disabled (по умолчанию
+  не активен; включается через --review-stage-5). M5-light
+  (forbidden_pattern для Stage 6) — Phase 3.
+
+  Cache-key Stage 8a (см. stages_review.compute_review_cache_key)
+  включает raw YAML rule pack целиком, поэтому любое изменение этого
+  файла или stage_*.yaml автоматически инвалидирует кэш ревью.

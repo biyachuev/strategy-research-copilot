@@ -504,6 +504,101 @@ Compute evidence-based confidence scores for the generated strategy.
 
 - missing strategy file: stage logs an error and returns no output
 
+## Stage 8a — Internal Consistency Review
+
+### Purpose
+
+Cleanroom LLM-based review of a freshly produced artifact (Stage 3, 5, or 6)
+against a stage-specific rule pack and the M6 authority glossary. Detects
+internal inconsistencies (authority misattribution, entity-resolution
+errors, numeric mismatches, unknown-vs-specifics conflicts, methodology
+errors) without access to the original source materials.
+
+Stage 8a is implemented as a reusable function in `stages_review.py`
+(`run_consistency_review`), called from `orchestrator.py` after the relevant
+generation stage succeeds. It is not a sequential stage in the pipeline
+sense — it runs after each instrumented generation stage.
+
+### Inputs
+
+- final markdown artifact (e.g. `Org Structure (Hypothesis) {company}.md`)
+- rule pack YAML for the stage (`rule_packs/stage_{3|5|6}.yaml`)
+- authority glossary `prompts/_glossary_authorities.md` (M6)
+- review prompt template `prompts/stage_8a_review.md`
+
+Sources are intentionally NOT provided — Stage 8a is cleanroom. Source
+verification is deferred to Stage 8c (Phase 6).
+
+### Allowed Tools
+
+- Claude CLI
+
+### Output
+
+For each reviewed artifact (Phase 2 covers Stage 3 and Stage 6 by default;
+Stage 5 is wired-but-disabled and opt-in via `--review-stage-5`):
+
+- `<Artifact-stem> Sanity-check Report.md` — adjacent to the artifact.
+- on `high`-severity issues in default mode: a warning banner inserted at
+  the top of the artifact, wrapped in
+  `<!-- consistency_banner_start -->` / `<!-- consistency_banner_end -->`
+  HTML markers (idempotent across reruns).
+- cache file at `_processing/stage_8a_cache/<sha>.json` for reproducibility.
+
+### Output Contract
+
+`Sanity-check Report.md` structure:
+
+1. H1 title.
+2. Metadata bullets: `Stage`, `Artifact`, `Cache key` (16-char prefix), `Mode`.
+3. `## Severity counts` table with rows `high / medium / low`.
+4. Optional reviewer-error notice if Claude failed to respond.
+5. `## Issues` — H3 block per issue ordered by severity (high → low),
+   each containing the rule_id, severity, narrative, blockquoted verbatim
+   quote from the artifact, and a `Suggested fix:` line.
+
+Each issue (in the underlying JSON cache) has:
+`rule_id`, `severity` (`high|medium|low`), `quote` (verbatim ≥ 10 chars
+substring of the artifact), `issue`, `suggested_fix`. Issues without a
+verbatim quote present in the artifact are dropped automatically as a
+cleanroom-mode anti-hallucination guard.
+
+### Severity Policy
+
+- default — high → status `completed_with_warnings`, banner inserted, run
+  continues; medium/low → recorded in report only.
+- `--strict-consistency` — high → status `failed`, the orchestrator
+  exits with status 1 and downstream stages do not run.
+- `--accept-high-severity` — high recorded in report without inserting the
+  banner; status `completed`. Mutually exclusive with `--strict-consistency`.
+- `--no-consistency-review` — Stage 8a is skipped entirely.
+- `--review-stage-5` — opts Stage 5 into Stage 8a review (disabled by
+  default in Phase 2).
+
+### Cache Key
+
+`SHA-256(document_content + rule_pack_yaml + glossary_md +
+review_prompt_md + mode + severity_policy_version)`. Any change in any
+input invalidates the cache automatically.
+
+### Failure Behavior
+
+- Claude reviewer call fails (network/timeout/empty response): the
+  Sanity-check Report is still written (with an error notice), and the
+  orchestrator treats the stage as `failed` (per Phase 2 policy — review
+  is a hard gate; missing review is treated like missing validation).
+- Rule pack missing or malformed YAML: stage `failed` (configuration error,
+  not retried).
+
+### Change Policy
+
+The following require coordinated updates to code, tests, prompts, and
+this section:
+- adding/removing a stage from Stage 8a coverage;
+- changing the severity policy semantics or default mode;
+- changing the cache-key composition;
+- changing the Sanity-check Report top-level structure.
+
 ## Cross-Stage Invariants
 
 ### Working Directory

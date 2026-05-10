@@ -1,7 +1,9 @@
 # Strategy Research CoPilot 2.0 - Requirements
 
 # Base requirements (always needed)
-# None - uses Claude CLI exclusively
+# - Claude CLI for analytical stages (no Python package)
+# - PyYAML for the consistency-review rule packs (Stage 8a, Phase 2+)
+PyYAML>=6.0
 
 # Optional: DuckDuckGo search mode (--search-engine ddg)
 # Install only if you need DDG mode instead of Claude WebSearch
