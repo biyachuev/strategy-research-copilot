@@ -519,6 +519,16 @@ Stage 8a is implemented as a reusable function in `stages_review.py`
 generation stage succeeds. It is not a sequential stage in the pipeline
 sense — it runs after each instrumented generation stage.
 
+Since Phase 3 the rule pack has **two actuators per rule**: a deterministic
+`forbidden_pattern` (M5-light regex preflight) and an `llm_check_prompt`
+(cleanroom LLM review). `run_consistency_review` runs the regex pass first,
+then the LLM pass (only if any rule has a non-empty `llm_check_prompt`),
+and merges the results — issues sharing the same `(rule_id, normalized_quote)`
+are deduplicated, with the regex entry winning on the verbatim quote and
+the LLM `suggested_fix` text merged in when the regex entry has none.
+Each issue carries a `source: regex|llm` tag surfaced in the Sanity-check
+Report.
+
 ### Inputs
 
 - final markdown artifact (e.g. `Org Structure (Hypothesis) {company}.md`)
@@ -554,8 +564,9 @@ Stage 5 is wired-but-disabled and opt-in via `--review-stage-5`):
 3. `## Severity counts` table with rows `high / medium / low`.
 4. Optional reviewer-error notice if Claude failed to respond.
 5. `## Issues` — H3 block per issue ordered by severity (high → low),
-   each containing the rule_id, severity, narrative, blockquoted verbatim
-   quote from the artifact, and a `Suggested fix:` line.
+   each containing the rule_id, severity, `Source:` line (`regex` |
+   `llm`), narrative, blockquoted verbatim quote from the artifact, and
+   a `Suggested fix:` line.
 
 Each issue (in the underlying JSON cache) has:
 `rule_id`, `severity` (`high|medium|low`), `quote` (verbatim ≥ 10 chars

@@ -993,3 +993,622 @@ def test_review_skipped_when_rule_pack_has_no_llm_active_rules(tmp_path: Path) -
     assert outcome.skipped is True
     assert outcome.status == "completed"
     assert outcome.skip_reason and "empty rule pack" in outcome.skip_reason
+
+
+# ── Phase 3 — M5-light regex linter ──────────────────────────────────────────
+
+
+def test_consistency_issue_default_source_is_llm() -> None:
+    """Phase 2 cached payloads and direct constructors must keep the
+    pre-Phase-3 behavior — only the regex path tags issues explicitly.
+    """
+
+    issue = stages_review.ConsistencyIssue(
+        rule_id="AUTHORITY_001",
+        rule_family="AUTHORITY",
+        severity="high",
+        quote="some verbatim string",
+        issue="x",
+        suggested_fix="y",
+    )
+    assert issue.source == stages_review.ISSUE_SOURCE_LLM
+
+
+def test_lint_authority_pattern_matches_fixture(tmp_path: Path) -> None:
+    """The canonical fixture must hit AUTHORITY_001 and METHODOLOGY_001
+    via the deterministic regex actuator — no Claude involved.
+    """
+
+    fixture_md = (FIXTURES_DIR / "authority_license_revocation.md").read_text(
+        encoding="utf-8"
+    )
+    rule_pack, _ = stages_review.load_rule_pack("stage_6", RULE_PACKS_DIR)
+    issues = stages_review.lint_artifact_with_patterns(
+        "stage_6",
+        fixture_md,
+        rule_pack,
+        logger=_silent_review_logger(),
+    )
+
+    rule_ids = {i.rule_id for i in issues}
+    assert rule_ids == {"AUTHORITY_001", "METHODOLOGY_001"}
+    for issue in issues:
+        assert issue.source == stages_review.ISSUE_SOURCE_REGEX
+        assert issue.severity == "high"  # canonical from rule pack
+        assert "Т-Технологии" in issue.quote
+        assert "банковскую лицензию" in issue.quote
+        # rule_family must be inferred consistently with the LLM path.
+        assert issue.rule_family in {"AUTHORITY", "METHODOLOGY"}
+
+
+def test_lint_authority_pattern_skips_regulator_subject() -> None:
+    """Whitelist regex must not flag legitimate ЦБ/Банк-России phrasings.
+
+    Without this guard the report would be flooded with FPs every time
+    Stage 6 mentions the regulator's actual prerogative.
+    """
+
+    legitimate_text = (
+        "## Risks\n\n"
+        "В предельном сценарии ЦБ отзовёт банковскую лицензию у нарушителя — "
+        "это полномочие Банка России по ст. 20 ФЗ «О банках».\n\n"
+        "Регулятор также может аннулировать банковскую лицензию.\n"
+    )
+    rule_pack, _ = stages_review.load_rule_pack("stage_6", RULE_PACKS_DIR)
+    issues = stages_review.lint_artifact_with_patterns(
+        "stage_6",
+        legitimate_text,
+        rule_pack,
+        logger=_silent_review_logger(),
+    )
+    assert issues == []
+
+
+def test_lint_authority_pattern_catches_passive_voice() -> None:
+    """The extended regex (Phase 3, post-peer-review) must catch the
+    inverted ordering: лицензия + passive verb + subj в творительном.
+
+    Without this the M5-light pre-LLM gate misses idiomatic phrasings
+    that are common in stress-test sections of strategy artifacts.
+    """
+
+    rule_pack, _ = stages_review.load_rule_pack("stage_6", RULE_PACKS_DIR)
+    samples = [
+        "Банковская лицензия будет отозвана акционером в 2026 году.",
+        "Банковская лицензия отозвана советом директоров без согласования с ЦБ.",
+    ]
+    for sample in samples:
+        issues = stages_review.lint_artifact_with_patterns(
+            "stage_6",
+            sample,
+            rule_pack,
+            logger=_silent_review_logger(),
+        )
+        rule_ids = {i.rule_id for i in issues}
+        assert "AUTHORITY_001" in rule_ids, f"missed passive form: {sample!r}"
+
+
+def test_lint_authority_pattern_catches_verbal_noun_ordering() -> None:
+    """The extended regex must catch verbal-noun-led phrasings such as
+    'При отзыве банковской лицензии материнской компанией ...' — the
+    actor surfaces AFTER the license phrase, not before.
+    """
+
+    rule_pack, _ = stages_review.load_rule_pack("stage_6", RULE_PACKS_DIR)
+    samples = [
+        "При отзыве банковской лицензии материнской компанией клиенты мигрируют в материнский банк.",
+        "Лишение банковской лицензии инвестором не предусмотрено законом.",
+        "Аннулирование банковской лицензии акционером приведёт к закрытию операций.",
+    ]
+    for sample in samples:
+        issues = stages_review.lint_artifact_with_patterns(
+            "stage_6",
+            sample,
+            rule_pack,
+            logger=_silent_review_logger(),
+        )
+        rule_ids = {i.rule_id for i in issues}
+        assert "AUTHORITY_001" in rule_ids, f"missed noun-led form: {sample!r}"
+
+
+def test_lint_authority_pattern_does_not_match_regulator_in_passive() -> None:
+    """The new alternations must not flag legitimate regulator-as-actor
+    phrasings even when the wording is passive or noun-led.
+    """
+
+    rule_pack, _ = stages_review.load_rule_pack("stage_6", RULE_PACKS_DIR)
+    negatives = [
+        "Банковская лицензия отозвана ЦБ за нарушения нормативов.",
+        "При отзыве банковской лицензии Банком России активируется план.",
+        "Лишение банковской лицензии — прерогатива регулятора.",
+    ]
+    for sample in negatives:
+        issues = stages_review.lint_artifact_with_patterns(
+            "stage_6",
+            sample,
+            rule_pack,
+            logger=_silent_review_logger(),
+        )
+        assert issues == [], f"false positive on regulator-as-actor: {sample!r}"
+
+
+def test_lint_only_runs_for_rules_with_forbidden_pattern() -> None:
+    """A rule pack with no filled forbidden_pattern fields must yield no
+    issues even if it has llm_check_prompt fields. Stage 3 in Phase 3 is
+    exactly this shape and is the canonical regression test.
+    """
+
+    rule_pack, _ = stages_review.load_rule_pack("stage_3", RULE_PACKS_DIR)
+    issues = stages_review.lint_artifact_with_patterns(
+        "stage_3",
+        "any artifact text",
+        rule_pack,
+        logger=_silent_review_logger(),
+    )
+    assert issues == []
+
+
+def test_lint_raises_on_invalid_regex(tmp_path: Path) -> None:
+    """A misconfigured rule pack (broken regex) must raise ValueError so the
+    orchestrator treats it as a setup failure — same severity as malformed
+    YAML. Silently skipping the bad rule is dangerous for future pattern-only
+    stages where the LLM actuator would not rescue the gap.
+    """
+
+    rule_pack = {
+        "stage": "stage_6",
+        "rules": [
+            {
+                "id": "AUTHORITY_001",
+                "severity": "high",
+                "description": "broken",
+                "forbidden_pattern": "(",  # invalid regex
+            },
+        ],
+    }
+    with pytest.raises(ValueError, match="AUTHORITY_001"):
+        stages_review.lint_artifact_with_patterns(
+            "stage_6",
+            "any artifact text",
+            rule_pack,
+            logger=_silent_review_logger(),
+        )
+
+
+def test_run_consistency_review_fails_setup_on_invalid_regex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end: a rule pack with a broken regex makes the orchestrator
+    flip the stage to `failed`, no Claude call, no banner inserted.
+    """
+
+    synthetic_pack = {
+        "stage": "stage_6",
+        "version": 99,
+        "rules": [
+            {
+                "id": "AUTHORITY_001",
+                "severity": "high",
+                "description": "broken setup",
+                "rationale": "test",
+                "requires_source_check": False,
+                "forbidden_pattern": "(",  # invalid regex
+                "llm_check_prompt": "",
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        stages_review,
+        "load_rule_pack",
+        lambda stage_id, rule_packs_dir: (synthetic_pack, ""),
+    )
+
+    artifact_path = tmp_path / "art.md"
+    artifact_path.write_text("# Strategy fragment\n", encoding="utf-8")
+
+    args = _make_review_args(tmp_path)
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+
+    call_count = {"n": 0}
+
+    def must_not_be_called(prompt: str, **kwargs: Any) -> str:
+        call_count["n"] += 1
+        return _mock_claude_response([])
+
+    original_call = stages_review.call_claude
+    stages_review.call_claude = must_not_be_called
+    try:
+        outcome = stages_review.run_consistency_review(
+            stage_id="stage_6",
+            artifact_path=artifact_path,
+            args=args,
+            logger=_silent_review_logger(),
+            prompts_dir=PROMPTS_DIR,
+            rule_packs_dir=RULE_PACKS_DIR,
+            glossary_path=GLOSSARY_PATH,
+        )
+    finally:
+        stages_review.call_claude = original_call
+
+    assert outcome.status == "failed"
+    assert call_count["n"] == 0, "Claude must not be called when setup fails"
+    assert outcome.report_path is None, (
+        "no report is written for setup errors — failure surfaces in stage status"
+    )
+    # Artifact must be untouched (no banner inserted).
+    assert stages_review.BANNER_START not in artifact_path.read_text(encoding="utf-8")
+
+
+def test_dedup_merges_regex_and_llm_on_same_rule_quote() -> None:
+    """Phase 3 dedup invariant: same (rule_id, normalized quote) collapses
+    to a single issue, regex stays primary (verbatim quote), LLM's
+    suggested_fix is merged into the primary entry.
+    """
+
+    regex_issue = stages_review.ConsistencyIssue(
+        rule_id="AUTHORITY_001",
+        rule_family="AUTHORITY",
+        severity="high",
+        quote="Т-Технологии отзовут банковскую лицензию",
+        issue="pattern matched",
+        suggested_fix="",
+        source=stages_review.ISSUE_SOURCE_REGEX,
+    )
+    llm_issue = stages_review.ConsistencyIssue(
+        rule_id="AUTHORITY_001",
+        rule_family="AUTHORITY",
+        severity="high",
+        # Whitespace difference must not break the merge.
+        quote="Т-Технологии   отзовут\nбанковскую лицензию",
+        issue="reviewer narrative",
+        suggested_fix="Reformulate via добровольная сдача лицензии.",
+        source=stages_review.ISSUE_SOURCE_LLM,
+    )
+
+    merged = stages_review.dedup_issues([regex_issue, llm_issue])
+    assert len(merged) == 1
+    out = merged[0]
+    assert out.source == stages_review.ISSUE_SOURCE_REGEX
+    assert out.quote == regex_issue.quote  # primary keeps verbatim regex match
+    assert "добровольная сдача" in out.suggested_fix
+    assert out.issue == "pattern matched"  # primary narrative kept
+
+
+def test_dedup_keeps_distinct_rule_ids_for_same_quote() -> None:
+    """AUTHORITY_001 and METHODOLOGY_001 share the same regex; both must
+    remain in the report even though the quote is identical — different
+    rule_ids → different issues by design.
+    """
+
+    quote = "Т-Технологии отзовут банковскую лицензию"
+    issues = [
+        stages_review.ConsistencyIssue(
+            rule_id="AUTHORITY_001",
+            rule_family="AUTHORITY",
+            severity="high",
+            quote=quote,
+            issue="",
+            suggested_fix="",
+            source=stages_review.ISSUE_SOURCE_REGEX,
+        ),
+        stages_review.ConsistencyIssue(
+            rule_id="METHODOLOGY_001",
+            rule_family="METHODOLOGY",
+            severity="high",
+            quote=quote,
+            issue="",
+            suggested_fix="",
+            source=stages_review.ISSUE_SOURCE_REGEX,
+        ),
+    ]
+    merged = stages_review.dedup_issues(issues)
+    assert {i.rule_id for i in merged} == {"AUTHORITY_001", "METHODOLOGY_001"}
+
+
+def test_run_consistency_review_emits_regex_issues_for_fixture(
+    tmp_path: Path,
+) -> None:
+    """End-to-end: the fixture goes through run_consistency_review with a
+    mocked LLM that returns nothing, but the regex pass alone must surface
+    AUTHORITY_001 + METHODOLOGY_001 as high-severity issues and trigger
+    the banner.
+    """
+
+    case = "authority_license_revocation"
+    fixture_md = (FIXTURES_DIR / f"{case}.md").read_text(encoding="utf-8")
+    artifact_path = tmp_path / f"{case}.md"
+    artifact_path.write_text(fixture_md, encoding="utf-8")
+
+    args = _make_review_args(tmp_path)
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+
+    # LLM returns no findings; regex alone must trigger high-severity.
+    fake_call = lambda prompt, **kwargs: _mock_claude_response([])
+
+    original_call = stages_review.call_claude
+    stages_review.call_claude = fake_call
+    try:
+        outcome = stages_review.run_consistency_review(
+            stage_id="stage_6",
+            artifact_path=artifact_path,
+            args=args,
+            logger=_silent_review_logger(),
+            prompts_dir=PROMPTS_DIR,
+            rule_packs_dir=RULE_PACKS_DIR,
+            glossary_path=GLOSSARY_PATH,
+        )
+    finally:
+        stages_review.call_claude = original_call
+
+    assert outcome.status == "completed_with_warnings"
+    assert outcome.has_high
+    assert outcome.result is not None
+    rule_ids = {i.rule_id for i in outcome.result.issues}
+    assert {"AUTHORITY_001", "METHODOLOGY_001"} <= rule_ids
+    # Each surfaced issue is tagged as regex (LLM returned []).
+    for issue in outcome.result.issues:
+        assert issue.source == stages_review.ISSUE_SOURCE_REGEX
+
+    report = outcome.report_path.read_text(encoding="utf-8")
+    # Language is "ru" in the test args, so the label is localized; the
+    # source tag itself stays in English (regex|llm) on both locales.
+    assert "Источник" in report or "Source" in report
+    assert "`regex`" in report
+    assert "AUTHORITY_001" in report
+    assert "METHODOLOGY_001" in report
+
+
+def test_run_consistency_review_merges_regex_and_llm_sources(
+    tmp_path: Path,
+) -> None:
+    """When both actuators flag the same rule on overlapping quotes, the
+    final report must contain both regex-only (M5) and LLM-only entries
+    where quotes differ, plus merged entries where they collide.
+
+    For the canonical fixture the regex captures
+    "Т-Технологии отзовут банковскую лицензию" and the (mocked) LLM
+    reports the longer "Если Т-Технологии отзовут банковскую лицензию у
+    Точки" — those normalize to different quotes, so dedup keeps both.
+    """
+
+    case = "authority_license_revocation"
+    fixture_md = (FIXTURES_DIR / f"{case}.md").read_text(encoding="utf-8")
+    artifact_path = tmp_path / f"{case}.md"
+    artifact_path.write_text(fixture_md, encoding="utf-8")
+
+    args = _make_review_args(tmp_path)
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+
+    mocked_issues = _issues_for_mock(_expected_for(case))
+    fake_call = lambda prompt, **kwargs: _mock_claude_response(mocked_issues)
+
+    original_call = stages_review.call_claude
+    stages_review.call_claude = fake_call
+    try:
+        outcome = stages_review.run_consistency_review(
+            stage_id="stage_6",
+            artifact_path=artifact_path,
+            args=args,
+            logger=_silent_review_logger(),
+            prompts_dir=PROMPTS_DIR,
+            rule_packs_dir=RULE_PACKS_DIR,
+            glossary_path=GLOSSARY_PATH,
+        )
+    finally:
+        stages_review.call_claude = original_call
+
+    assert outcome.result is not None
+    sources_per_rule: dict[str, set[str]] = {}
+    for issue in outcome.result.issues:
+        sources_per_rule.setdefault(issue.rule_id, set()).add(issue.source)
+
+    # Both AUTHORITY_001 and METHODOLOGY_001 must have at least one regex
+    # entry AND at least one llm entry — proving the merge pipeline ran
+    # both actuators end-to-end.
+    for rule_id in ("AUTHORITY_001", "METHODOLOGY_001"):
+        assert rule_id in sources_per_rule, f"{rule_id} missing from report"
+        assert sources_per_rule[rule_id] == {
+            stages_review.ISSUE_SOURCE_REGEX,
+            stages_review.ISSUE_SOURCE_LLM,
+        }, f"{rule_id} sources={sources_per_rule[rule_id]!r}"
+
+
+def test_run_consistency_review_dedups_when_quotes_align(tmp_path: Path) -> None:
+    """If the LLM happens to quote the exact same substring the regex
+    produces, the merge step must collapse to one issue per rule_id with
+    the LLM's suggested_fix merged in.
+    """
+
+    case = "authority_license_revocation"
+    fixture_md = (FIXTURES_DIR / f"{case}.md").read_text(encoding="utf-8")
+    artifact_path = tmp_path / f"{case}.md"
+    artifact_path.write_text(fixture_md, encoding="utf-8")
+
+    # Mock LLM to return the SAME substring the regex captures.
+    aligned_quote = "Т-Технологии отзовут банковскую лицензию"
+    mocked_issues = [
+        {
+            "rule_id": "AUTHORITY_001",
+            "severity": "high",
+            "quote": aligned_quote,
+            "issue": "llm narrative",
+            "suggested_fix": "Reformulate via добровольная сдача.",
+        },
+        {
+            "rule_id": "METHODOLOGY_001",
+            "severity": "high",
+            "quote": aligned_quote,
+            "issue": "llm methodology narrative",
+            "suggested_fix": "Use feasible falsifier.",
+        },
+    ]
+
+    args = _make_review_args(tmp_path)
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+
+    fake_call = lambda prompt, **kwargs: _mock_claude_response(mocked_issues)
+    original_call = stages_review.call_claude
+    stages_review.call_claude = fake_call
+    try:
+        outcome = stages_review.run_consistency_review(
+            stage_id="stage_6",
+            artifact_path=artifact_path,
+            args=args,
+            logger=_silent_review_logger(),
+            prompts_dir=PROMPTS_DIR,
+            rule_packs_dir=RULE_PACKS_DIR,
+            glossary_path=GLOSSARY_PATH,
+        )
+    finally:
+        stages_review.call_claude = original_call
+
+    assert outcome.result is not None
+    by_rule: dict[str, list[stages_review.ConsistencyIssue]] = {}
+    for issue in outcome.result.issues:
+        by_rule.setdefault(issue.rule_id, []).append(issue)
+
+    for rule_id in ("AUTHORITY_001", "METHODOLOGY_001"):
+        entries = by_rule.get(rule_id, [])
+        assert len(entries) == 1, (
+            f"{rule_id}: expected single merged entry, got "
+            f"{[(e.source, e.quote) for e in entries]}"
+        )
+        merged = entries[0]
+        assert merged.source == stages_review.ISSUE_SOURCE_REGEX
+        assert merged.suggested_fix, (
+            f"{rule_id}: LLM suggested_fix must be merged into regex primary"
+        )
+
+
+def test_run_consistency_review_pattern_only_stage_no_llm_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Synthetic rule pack with regex but no llm_check_prompt: the regex
+    pass must run, but the orchestrator must NOT contact Claude.
+    """
+
+    # Inline rule pack: only forbidden_pattern, no llm_check_prompt.
+    synthetic_pack = {
+        "stage": "stage_6",
+        "version": 99,
+        "rules": [
+            {
+                "id": "AUTHORITY_001",
+                "severity": "high",
+                "description": "pattern-only test rule",
+                "rationale": "test",
+                "requires_source_check": False,
+                "forbidden_pattern": r"trigger-string",
+                "llm_check_prompt": "",
+            }
+        ],
+    }
+    synthetic_yaml = "stage: stage_6\nversion: 99\nrules: []\n"  # only the YAML text matters for cache key
+
+    def fake_load_rule_pack(stage_id, rule_packs_dir):
+        return synthetic_pack, synthetic_yaml
+
+    monkeypatch.setattr(stages_review, "load_rule_pack", fake_load_rule_pack)
+
+    artifact_path = tmp_path / "art.md"
+    artifact_path.write_text(
+        "Some content with trigger-string embedded for the regex.\n",
+        encoding="utf-8",
+    )
+
+    args = _make_review_args(tmp_path)
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+
+    call_count = {"n": 0}
+
+    def must_not_be_called(prompt: str, **kwargs: Any) -> str:
+        call_count["n"] += 1
+        return _mock_claude_response([])
+
+    original_call = stages_review.call_claude
+    stages_review.call_claude = must_not_be_called
+    try:
+        outcome = stages_review.run_consistency_review(
+            stage_id="stage_6",
+            artifact_path=artifact_path,
+            args=args,
+            logger=_silent_review_logger(),
+            prompts_dir=PROMPTS_DIR,
+            rule_packs_dir=RULE_PACKS_DIR,
+            glossary_path=GLOSSARY_PATH,
+        )
+    finally:
+        stages_review.call_claude = original_call
+
+    assert call_count["n"] == 0, "pattern-only stage must not invoke Claude"
+    assert not outcome.skipped, "pattern-only stage must still produce a report"
+    assert outcome.result is not None
+    assert len(outcome.result.issues) == 1
+    assert outcome.result.issues[0].source == stages_review.ISSUE_SOURCE_REGEX
+    assert outcome.result.issues[0].quote == "trigger-string"
+    assert outcome.has_high
+    assert outcome.status == "completed_with_warnings"
+    report = outcome.report_path.read_text(encoding="utf-8")
+    assert "`regex`" in report
+    assert "AUTHORITY_001" in report
+
+
+def test_sanity_report_includes_source_for_each_issue(tmp_path: Path) -> None:
+    """The rendered report must surface the actuator for every issue so
+    operators can tell deterministic hits from model judgments at a glance.
+    """
+
+    case = "authority_license_revocation"
+    fixture_md = (FIXTURES_DIR / f"{case}.md").read_text(encoding="utf-8")
+    artifact_path = tmp_path / f"{case}.md"
+    artifact_path.write_text(fixture_md, encoding="utf-8")
+
+    args = _make_review_args(tmp_path)
+    args.processing_dir.mkdir(parents=True, exist_ok=True)
+
+    fake_call = lambda prompt, **kwargs: _mock_claude_response(
+        _issues_for_mock(_expected_for(case))
+    )
+    original_call = stages_review.call_claude
+    stages_review.call_claude = fake_call
+    try:
+        outcome = stages_review.run_consistency_review(
+            stage_id="stage_6",
+            artifact_path=artifact_path,
+            args=args,
+            logger=_silent_review_logger(),
+            prompts_dir=PROMPTS_DIR,
+            rule_packs_dir=RULE_PACKS_DIR,
+            glossary_path=GLOSSARY_PATH,
+        )
+    finally:
+        stages_review.call_claude = original_call
+
+    report = outcome.report_path.read_text(encoding="utf-8")
+    # H3 issue header followed shortly by a Source/Источник line.
+    issue_block_count = report.count("###")
+    # Label is localized; tag content stays in English regex/llm.
+    source_label_count = report.count("**Source:**") + report.count(
+        "**Источник:**"
+    )
+    assert source_label_count == issue_block_count, (
+        f"each H3 issue must have a Source line; got {source_label_count} "
+        f"Source lines for {issue_block_count} H3 headers"
+    )
+    assert "`regex`" in report or "`llm`" in report
+
+
+def test_pattern_active_rules_filter() -> None:
+    """The pack loader returns only rules with a non-empty forbidden_pattern."""
+
+    pack = {
+        "stage": "stage_6",
+        "rules": [
+            {"id": "AUTHORITY_001", "forbidden_pattern": "x"},
+            {"id": "AUTHORITY_002", "forbidden_pattern": "   "},  # whitespace only
+            {"id": "AUTHORITY_003", "forbidden_pattern": ""},
+            {"id": "AUTHORITY_004", "llm_check_prompt": "only LLM"},
+        ],
+    }
+    active = stages_review._pattern_active_rules(pack)
+    assert {r["id"] for r in active} == {"AUTHORITY_001"}

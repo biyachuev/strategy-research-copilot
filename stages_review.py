@@ -83,6 +83,12 @@ _RULE_FAMILIES: tuple[str, ...] = (
 # ── data types ───────────────────────────────────────────────────────────────
 
 
+# Phase 3 (M5-light) sources. Phase 4 will add ``"m1_validator"``.
+ISSUE_SOURCE_REGEX = "regex"
+ISSUE_SOURCE_LLM = "llm"
+ALLOWED_ISSUE_SOURCES: tuple[str, ...] = (ISSUE_SOURCE_REGEX, ISSUE_SOURCE_LLM)
+
+
 @dataclass(frozen=True)
 class ConsistencyIssue:
     rule_id: str
@@ -91,6 +97,10 @@ class ConsistencyIssue:
     quote: str
     issue: str
     suggested_fix: str
+    # Phase 3: which actuator surfaced this issue. Default keeps Phase 2
+    # call sites and cached payloads (which never had the field) on the
+    # LLM branch — only the new lint path sets it explicitly.
+    source: str = ISSUE_SOURCE_LLM
 
 
 @dataclass
@@ -192,8 +202,8 @@ def active_rules(rule_pack: dict) -> list[dict]:
 def _llm_active_rules(rule_pack: dict) -> list[dict]:
     """Subset of active rules that have a non-empty ``llm_check_prompt``.
 
-    Stage 8a is LLM-only; ``forbidden_pattern``-only rules are intentionally
-    skipped here (they belong to M5-light, Phase 3).
+    Stage 8a (the cleanroom LLM reviewer) only consumes these. Phase 3's
+    ``forbidden_pattern`` actuator is exposed via ``_pattern_active_rules``.
     """
 
     out: list[dict] = []
@@ -202,6 +212,24 @@ def _llm_active_rules(rule_pack: dict) -> list[dict]:
             continue
         prompt = rule.get("llm_check_prompt")
         if prompt and str(prompt).strip():
+            out.append(rule)
+    return out
+
+
+def _pattern_active_rules(rule_pack: dict) -> list[dict]:
+    """Subset of active rules that have a non-empty ``forbidden_pattern``.
+
+    Phase 3 (M5-light) consumes these via ``lint_artifact_with_patterns``.
+    A rule may be both pattern- and LLM-active; in that case both actuators
+    fire and the dedup pass merges their results.
+    """
+
+    out: list[dict] = []
+    for rule in rule_pack.get("rules", []):
+        if not isinstance(rule, dict):
+            continue
+        pattern = rule.get("forbidden_pattern")
+        if pattern and str(pattern).strip():
             out.append(rule)
     return out
 
@@ -442,6 +470,135 @@ def _count_by_severity(issues: Iterable[ConsistencyIssue]) -> dict[str, int]:
     for issue in issues:
         counts[issue.severity] = counts.get(issue.severity, 0) + 1
     return counts
+
+
+# ── M5-light: deterministic regex linter (Phase 3) ───────────────────────────
+
+
+def _normalize_quote(quote: str) -> str:
+    """Whitespace-collapsed lowercased view used as the dedup key.
+
+    Two quotes that differ only by line-wrapping or capitalization should
+    collapse to a single issue when they share the same ``rule_id``.
+    """
+
+    return re.sub(r"\s+", " ", quote).strip().lower()
+
+
+def lint_artifact_with_patterns(
+    stage_id: str,
+    artifact_text: str,
+    rule_pack: dict,
+    *,
+    logger: logging.Logger | None = None,
+) -> list[ConsistencyIssue]:
+    """Scan ``artifact_text`` against every rule's ``forbidden_pattern``.
+
+    Phase 3 (M5-light) deterministic counterpart to the cleanroom LLM
+    reviewer. One rule may match multiple times in a single artifact;
+    each match becomes a separate issue and the verbatim quote is
+    ``re.search().group(0)`` (no transformation).
+
+    Severity is canonical from the rule pack — same invariant as the
+    LLM-side ``_coerce_issues`` (Phase 2 fix #1). The regex is treated
+    purely as a detector; metadata stays in YAML.
+    """
+
+    issues: list[ConsistencyIssue] = []
+    for rule in rule_pack.get("rules", []):
+        if not isinstance(rule, dict):
+            continue
+        pattern = rule.get("forbidden_pattern")
+        if not (pattern and str(pattern).strip()):
+            continue
+        rule_id = rule.get("id")
+        severity = rule.get("severity")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            continue
+        if not isinstance(severity, str) or severity not in ALLOWED_SEVERITIES:
+            if logger:
+                logger.warning(
+                    "M5-light: rule %r has invalid severity %r — skipping pattern.",
+                    rule_id,
+                    severity,
+                )
+            continue
+        family = _rule_family(rule_id) or ""
+        try:
+            compiled = re.compile(str(pattern), re.MULTILINE)
+        except re.error as exc:
+            # Invalid regex in a rule pack is a setup error, not a per-rule
+            # runtime hiccup. Silently skipping risks turning a typo into a
+            # "stage passed with zero issues" — fine while the LLM actuator
+            # rescues us, but disastrous for any future pattern-only rule.
+            # Surface it as ValueError so run_consistency_review() converts
+            # it into a stage `failed` outcome (same path as malformed YAML).
+            raise ValueError(
+                f"M5-light: invalid regex for {rule_id} in rule pack "
+                f"{stage_id}: {exc}"
+            ) from exc
+        description = str(rule.get("description", "")).strip()
+        for match in compiled.finditer(artifact_text):
+            quote = match.group(0)
+            if not quote.strip():
+                continue
+            issue_text = description or (
+                f"M5-light pattern for {rule_id} fired."
+            )
+            issues.append(
+                ConsistencyIssue(
+                    rule_id=rule_id,
+                    rule_family=family,
+                    severity=severity,
+                    quote=quote,
+                    issue=issue_text,
+                    suggested_fix="",  # populated by LLM merge in dedup_issues
+                    source=ISSUE_SOURCE_REGEX,
+                )
+            )
+    return issues
+
+
+def dedup_issues(issues: list[ConsistencyIssue]) -> list[ConsistencyIssue]:
+    """Merge issues that report the same ``(rule_id, normalized_quote)``.
+
+    When a regex- and an LLM-sourced issue collide:
+
+    - the regex entry is the primary (its quote is verbatim ``group(0)``);
+    - if the regex entry has an empty ``suggested_fix`` and the LLM entry
+      has one, the LLM text is merged in;
+    - the LLM ``issue`` narrative is kept only if the regex narrative is
+      empty (regex usually inherits the rule description).
+
+    Order is preserved by first-occurrence of each key, so the report's
+    ordering remains predictable across runs.
+    """
+
+    seen: dict[tuple[str, str], int] = {}
+    result: list[ConsistencyIssue] = []
+    for issue in issues:
+        key = (issue.rule_id, _normalize_quote(issue.quote))
+        if key not in seen:
+            seen[key] = len(result)
+            result.append(issue)
+            continue
+        existing = result[seen[key]]
+        primary, secondary = (
+            (existing, issue)
+            if existing.source == ISSUE_SOURCE_REGEX
+            else (issue, existing)
+        )
+        merged = ConsistencyIssue(
+            rule_id=primary.rule_id,
+            rule_family=primary.rule_family,
+            severity=primary.severity,
+            quote=primary.quote,
+            issue=primary.issue or secondary.issue,
+            suggested_fix=primary.suggested_fix or secondary.suggested_fix,
+            source=primary.source,
+        )
+        result[seen[key]] = merged
+    return result
 
 
 def review_artifact(
@@ -703,6 +860,7 @@ def render_sanity_report(
     issues_label = "Issues" if not is_ru else "Нестыковки"
     quote_label = "Quote" if not is_ru else "Цитата"
     suggestion_label = "Suggested fix" if not is_ru else "Предлагаемая правка"
+    source_label = "Source" if not is_ru else "Источник"
 
     lines.append(f"## {issues_label}")
     lines.append("")
@@ -710,6 +868,12 @@ def render_sanity_report(
         lines.append(
             f"### {idx}. `{issue.rule_id}` — {issue.severity.upper()}"
         )
+        lines.append("")
+        # Phase 3: surface which actuator (regex linter or cleanroom LLM)
+        # raised this issue — operators reading the report need to know
+        # whether the finding is a deterministic pattern hit or a model
+        # judgment they should weight differently.
+        lines.append(f"**{source_label}:** `{issue.source}`")
         lines.append("")
         if issue.issue:
             lines.append(issue.issue)
@@ -812,19 +976,21 @@ def run_consistency_review(
 
     processing_dir: Path = args.processing_dir
 
-    # Pre-flight: if the rule pack has no LLM-active rules, do not even
-    # attempt a Claude call. This keeps Stage 5 (rules declared but
-    # llm_check_prompt empty in Phase 2) from burning a reviewer call when
-    # opted in via --review-stage-5; a transient timeout would otherwise
-    # hard-fail the stage despite there being nothing to check.
+    # Pre-flight: load the pack to inspect actuators. Phase 3 generalises
+    # the Phase 2 short-circuit — we now skip only when neither a
+    # ``forbidden_pattern`` nor an ``llm_check_prompt`` is filled anywhere
+    # in the pack. Stage 5 (declared but unfilled) still hits this branch.
     try:
         rule_pack, _ = load_rule_pack(stage_id, rule_packs_dir)
     except (FileNotFoundError, ValueError, yaml.YAMLError) as exc:
         logger.error("Stage 8a setup error for %s: %r", stage_id, exc)
         return ReviewOutcome(status="failed", result=None, report_path=None)
-    if not _llm_active_rules(rule_pack):
+    pattern_rules = _pattern_active_rules(rule_pack)
+    llm_rules = _llm_active_rules(rule_pack)
+    if not pattern_rules and not llm_rules:
         logger.info(
-            "Stage 8a skipped for %s — rule pack has no LLM-active rules.",
+            "Stage 8a skipped for %s — rule pack has no active actuators "
+            "(no forbidden_pattern, no llm_check_prompt).",
             stage_id,
         )
         return ReviewOutcome(
@@ -835,27 +1001,84 @@ def run_consistency_review(
             skip_reason="empty rule pack (no llm_check_prompt fields)",
         )
 
-    try:
-        result = review_artifact(
+    # Phase 3 — regex preflight runs against the same banner-stripped view
+    # the LLM reviewer will see, so quotes from both sources line up for
+    # the dedup pass. We rebuild the stripped view here even though
+    # review_artifact() does the same internally; otherwise the pattern
+    # could match against a previously inserted banner.
+    raw_artifact_text = artifact_path.read_text(encoding="utf-8")
+    artifact_text_for_lint = strip_warning_banner(raw_artifact_text)
+    regex_issues: list[ConsistencyIssue] = []
+    if pattern_rules:
+        try:
+            regex_issues = lint_artifact_with_patterns(
+                stage_id,
+                artifact_text_for_lint,
+                rule_pack,
+                logger=logger,
+            )
+        except ValueError as exc:
+            # Same shape as malformed-YAML setup errors above: a misconfigured
+            # rule pack must not pass silently.
+            logger.error("Stage 8a / M5-light setup error for %s: %r", stage_id, exc)
+            return ReviewOutcome(status="failed", result=None, report_path=None)
+        logger.info(
+            "Stage 8a / M5-light: %d regex issue(s) for %s.",
+            len(regex_issues),
             stage_id,
-            artifact_path,
-            args=args,
-            logger=logger,
-            prompts_dir=prompts_dir,
-            rule_packs_dir=rule_packs_dir,
-            glossary_path=glossary_path,
-            processing_dir=processing_dir,
         )
-    except (FileNotFoundError, ValueError, yaml.YAMLError) as exc:
-        # Configuration-level failure — no rule pack, malformed YAML, etc.
-        # These are programmer/setup errors, not transient failures, so we
-        # surface them as a stage failure rather than retry.
-        logger.error("Stage 8a setup error for %s: %r", stage_id, exc)
-        return ReviewOutcome(
-            status="failed",
-            result=None,
-            report_path=None,
+
+    if llm_rules:
+        try:
+            result = review_artifact(
+                stage_id,
+                artifact_path,
+                args=args,
+                logger=logger,
+                prompts_dir=prompts_dir,
+                rule_packs_dir=rule_packs_dir,
+                glossary_path=glossary_path,
+                processing_dir=processing_dir,
+            )
+        except (FileNotFoundError, ValueError, yaml.YAMLError) as exc:
+            # Configuration-level failure — no rule pack, malformed YAML, etc.
+            # These are programmer/setup errors, not transient failures, so we
+            # surface them as a stage failure rather than retry.
+            logger.error("Stage 8a setup error for %s: %r", stage_id, exc)
+            return ReviewOutcome(
+                status="failed",
+                result=None,
+                report_path=None,
+            )
+    else:
+        # Pattern-only stage (no llm_check_prompt anywhere). Build a synthetic
+        # review result so the rest of the pipeline (report, banner, severity
+        # policy) still runs unchanged.
+        result = ReviewResult(
+            issues=[],
+            counts={sev: 0 for sev in ALLOWED_SEVERITIES},
+            cache_key="",
+            cache_hit=False,
+            error=None,
+            raw_response=(
+                "M5-light only: rule pack has no LLM-active rules; "
+                "regex preflight was the sole actuator."
+            ),
         )
+
+    # Merge regex- and LLM-sourced issues for the report. Regex issues come
+    # first so that on collision the regex entry wins primary status (its
+    # quote is verbatim ``re.search().group(0)``).
+    merged_issues = dedup_issues(regex_issues + list(result.issues))
+    merged_counts = _count_by_severity(merged_issues)
+    result = ReviewResult(
+        issues=merged_issues,
+        counts=merged_counts,
+        cache_key=result.cache_key,
+        cache_hit=result.cache_hit,
+        error=result.error,
+        raw_response=result.raw_response,
+    )
 
     if result.error:
         # Per user choice: hard-fail the stage on reviewer-call failure.

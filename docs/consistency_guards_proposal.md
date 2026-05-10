@@ -1,6 +1,6 @@
 # Consistency Guards — Proposal & Requirements
 
-**Дата:** 2026-05-10 (rev. 3 — добавлены уточнения после реализации Phase 1+2; см. секцию «Refinements» в конце документа)
+**Дата:** 2026-05-10 (rev. 4 — добавлены уточнения после реализации Phase 3 поверх rev. 3; см. секции «Refinements» в конце документа)
 **Контекст:** анализ артефакта `Runs/Точка Банк/Org Structure (Hypothesis) Точка Банк.md` выявил 8 классов внутренних нестыковок (двоение юр. лиц, сумма долей >100%, double-counting кругов, приписывание акционеру полномочий регулятора и пр.). Cессия Codex параллельно обнаружила тот же класс ошибки в Stage 6 (falsifier про отзыв лицензии «Т-Технологиями»). Текущий пайплайн содержит preflight self-check внутри `prompts/stage_6_strategy_generation.md` (это не отдельный LLM-критик, а silent-аудит внутри того же generation call — фактически реализация M3 в одной стадии), но ни структурного промежуточного представления, ни независимого ревью нет.
 
 Этот документ фиксирует два самосогласованных варианта реализации защитных мер и рекомендацию.
@@ -10,6 +10,16 @@
 ## Общий каталог мер
 
 Меры пронумерованы как в обсуждении (M1–M7 — для inline-стадий, Stage 8 — отдельная).
+
+> ⓘ **Implementation paths в этой и следующей таблице — это начальный
+> черновик rev. 1.** К моменту реализации они изменились. Текущие пути:
+> Stage 8a + M5-light живут в `stages_review.py` (не `stages.py` /
+> `core_support.py`); review-функция называется `run_consistency_review`
+> + `lint_artifact_with_patterns`, не `review_artifact(..., mode=)`.
+> Полное описание актуальной архитектуры — в секциях «Refinements after
+> Phase 1+2 implementation» (rev. 3) и «Refinements after Phase 3
+> implementation» (rev. 4) внизу документа, плюс `docs/STAGE_CONTRACTS.md`
+> § Stage 8a.
 
 | ID | Мера | Тип | Где живёт |
 |---|---|---|---|
@@ -24,7 +34,7 @@
 | **Stage 8b** | **Patch pass** поверх confirmed issues. По умолчанию `--review-only` (патч не применяется). После применения патча **обязательно повторно прогоняется**: citation validation, markdown validation, и для Stage 3/5 — соответствующий M1-валидатор. Иначе патч может починить смысл, но сломать сноски/таблицы. | Новая функция | `patch_artifact(path, issues, mode)` + re-validation hooks |
 | **Stage 8c** | **Evidence Spot-check** — отдельный режим Stage 8 для high-risk claims (severity=high + правило с `requires_source_check`). **Извлечение snippets детерминированное:** парсер footnotes (уже есть в `validate_citation_artifact`) для каждого высокорискового claim открывает `source_file`, берёт строки/страницы из citation (±N строк контекста, конфигурируется), и подаёт ревьюеру **только этот фрагмент**, не весь источник. Это явное архитектурное ограничение — не «дать LLM все материалы». Ловит «источник реально это подтверждает?». Дополняет 8a, не заменяет. | Новая функция | `review_artifact(..., mode="evidence")` + `extract_citation_snippets()` |
 
-**Архитектурное замечание.** Stage 8 реализуется не как «одна стадия в конце пайплайна», а как переиспользуемая функция `review_artifact(stage_id, path, rule_pack, mode)`, вызываемая из orchestrator после нужных стадий (3, 5, 6 — в выбранной комбинации). Кэш-ключ: `hash(document + rule_pack_version + glossary_version + review_prompt_version + mode)`. Это позволяет переиспользовать ревью при идентичных входах и не ломать нумерацию основных стадий.
+**Архитектурное замечание.** Stage 8 реализуется не как «одна стадия в конце пайплайна», а как переиспользуемая функция `review_artifact(stage_id, path, rule_pack, mode)`, вызываемая из orchestrator после нужных стадий (3, 5, 6 — в выбранной комбинации). Кэш-ключ: `hash(document + rule_pack_version + glossary_version + review_prompt_version + mode)`. Это позволяет переиспользовать ревью при идентичных входах и не ломать нумерацию основных стадий. _(Реализованное API чуть отличается: `run_consistency_review(...)` оборачивает `review_artifact(...)` + M5-light regex linter; см. rev. 3/4 refinements.)_
 
 Конфликты ролей и нюансы:
 - **M2 vs Stage 8** — оба делают LLM-проверку готового артефакта. При выборе Stage 8 M2 становится избыточным.
@@ -73,6 +83,10 @@
 ## Вариант B — «Structured pipeline + cleanroom review»
 
 **Философия:** для критичных фактологических артефактов (Stage 3 и 5) доверяем не прозе, а типизированному промежуточному представлению с детерминированным валидатором. Сверху — независимое cleanroom-ревью как отдельная стадия, переиспользуемая для 3/5/6.
+
+> ⓘ **Таблица состава ниже — план rev. 1.** Phase 1–3 уже реализованы;
+> актуальные пути модулей, имена функций и фазовая последовательность —
+> в секциях «Refinements» внизу документа.
 
 ### Состав
 
@@ -352,3 +366,388 @@
   Phase 3+4 на основе data из реальных прогонов: если Stage 8a даёт
   много false positives «по факту правды», Phase 6 нужен; если low —
   можно отложить или отменить.
+
+---
+
+## Refinements after Phase 3 implementation (rev. 4, 2026-05-10)
+
+После реализации Phase 3 (M5-light regex linter + интеграция с Phase 2
+LLM-actor через `run_consistency_review`, см. ветку с коммитом, который
+пользователь принимает после ревью) часть мест в плане Phase 4 / 5 / 6
+получила конкретные опоры в коде, которых не было на момент rev. 3.
+Этот блок не отменяет уточнения rev. 3; он надстраивается над ними.
+
+Секция включает доработки по фидбеку второго ревьюера от 2026-05-10
+(центральная поправка — gating role M1, см. ниже).
+
+Ключевые опоры в коде, появившиеся к концу Phase 3:
+
+- `stages_review.ConsistencyIssue` — frozen dataclass с полем
+  `source: "regex" | "llm"` (default `"llm"` для обратной совместимости с
+  Phase 2 cached payloads). Поле — единое расширение для всех актуаторов.
+- `stages_review.lint_artifact_with_patterns(stage_id, artifact_text,
+  rule_pack, *, logger=None) -> list[ConsistencyIssue]` — самостоятельный
+  актуатор без Claude-вызовов. Выбрасывает `ValueError` при
+  невалидной regex; вызывающая сторона трактует это как setup failure
+  (аналогично malformed YAML в Phase 2).
+- `stages_review.dedup_issues(list[ConsistencyIssue]) ->
+  list[ConsistencyIssue]` — детерминированный merge по ключу
+  `(rule_id, normalized_quote)`. Order of precedence в Phase 3: regex
+  primary, LLM secondary; LLM `suggested_fix` мерджится в primary, если
+  у primary он пуст.
+- `run_consistency_review` теперь работает по сценарию `load pack →
+  regex pass → LLM pass (если есть llm_check_prompt) → merge+dedup →
+  severity policy → banner + Sanity-check Report`. Pattern-only стадия
+  поддержана: при отсутствии `llm_check_prompt` строится synthetic
+  `ReviewResult`, Claude не вызывается.
+- В Sanity-check Report у каждого issue есть строка `**Source:** \`regex|llm\``
+  (локализовано как `Источник:` в ru). Format закреплён в
+  `docs/STAGE_CONTRACTS.md` § Stage 8a.
+
+### Phase 4 — M1 (структурный JSON для Stage 3) — обновлённый план
+
+Уточнения rev. 3 (T1–T5) остаются в силе. Дополнения:
+
+> **Архитектурное правило (центральное для Phase 4).** M1 — это в первую
+> очередь **gating validator** в structured pipeline `3a → validator →
+> 3b`: невалидный 3a JSON НЕ ПОПАДАЕТ на этап 3b markdown rendering,
+> retry-логика 3a/3b или (после исчерпания попыток) failure без
+> артефакта. Это блокирующий шаг, а не post-hoc reviewer.
+>
+> Reporting integration (T8) — это ВТОРИЧНАЯ роль M1: те validation
+> findings, которые валидатор может выразить как issue (sum mismatch с
+> explicit oговоркой, частично разрешимые duplicates), surface-ятся
+> через `precomputed_issues` в Sanity-check Report. Без блокирующей
+> валидации M1 теряет ключевую ценность Phase 4 — «не допустить
+> плохой markdown», а не «повесить banner после факта».
+>
+> Эти две роли НЕ взаимозаменяемы. Phase 4 должна реализовать обе:
+> (а) primary — gating валидатор внутри Stage 3, (б) secondary —
+> precomputed_issues bridge в `run_consistency_review` для unified
+> отчётности.
+
+- **T6. M1 validator как третий актуатор `ConsistencyIssue.source`.**
+  Расширить enum в `stages_review.py`: добавить
+  `ISSUE_SOURCE_M1_VALIDATOR = "m1_validator"` и добавить значение в
+  `ALLOWED_ISSUE_SOURCES`. Default остаётся `"llm"` — никакие Phase 2
+  cached payload-ы не ломаются. Phase 4 НЕ должен бампить severity
+  policy version (issue-level metadata, не политика).
+
+- **T7. M1 validator — отдельная функция с типизированным outcome,
+  отделённым от reporting issues.** Reporting (`ConsistencyIssue`) и
+  gating (block 3b / retry 3a / fail stage) — РАЗНЫЕ концепции, не
+  смешивать в один list. Validator возвращает структурированный
+  outcome; orchestrator отдельно использует его для control flow и
+  отдельно — для reporting bridge (T8).
+
+  Сигнатура (предлагаемая):
+
+  ```python
+  # stages.py или новый stages_m1.py
+
+  @dataclass(frozen=True)
+  class M1ValidationFinding:
+      """Single finding from a deterministic M1 validation check."""
+      rule_id: str            # AUTHORITY_001 / ENTITY_001 / NUMERIC_001 / ...
+      severity: str           # canonical from rule pack
+      quote: str              # verbatim substring of the rendered markdown
+                              # (or "" for findings that only exist in JSON-space)
+      issue: str              # human-readable narrative
+      suggested_fix: str      # may be empty
+      blocking: bool          # True → block 3b until 3a is retried or stage fails
+
+  @dataclass
+  class M1ValidationOutcome:
+      """Result of running the M1 validator on a 3a JSON payload."""
+      findings: list[M1ValidationFinding]
+
+      @property
+      def blocking_findings(self) -> list[M1ValidationFinding]:
+          return [f for f in self.findings if f.blocking]
+
+      @property
+      def reportable_findings(self) -> list[M1ValidationFinding]:
+          # Both blocking and non-blocking findings flow into the Sanity-check
+          # Report on the runs where 3b actually rendered an artifact — i.e.
+          # when blocking_findings was empty (or became empty after retry).
+          # On retry-exhaust runs there is no markdown to attach a report to;
+          # see T8/T12 for that failure path.
+          return list(self.findings)
+
+  def validate_stage_3_entities(
+      json_path: Path | dict,
+      *,
+      logger: logging.Logger | None = None,
+  ) -> M1ValidationOutcome:
+      """Run deterministic checks on the validated 3a JSON.
+      Severity is canonical from rule_packs/stage_3.yaml (Phase 2 fix #1
+      invariant). Caller is responsible for converting findings into
+      ConsistencyIssue when passing them to run_consistency_review()."""
+  ```
+
+  Findings конвертируются в `ConsistencyIssue` отдельной helper-функцией
+  (например, `m1_findings_to_issues(outcome) -> list[ConsistencyIssue]`),
+  которая просто проставляет `source="m1_validator"`. Это держит
+  reporting type изолированным от validator-specific полей вроде
+  `blocking`.
+
+  Четыре уровня ошибок, которые НЕ надо смешивать:
+
+  1. **Setup / config failure** (validator-схема не загружается,
+     malformed `rule_packs/stage_3.yaml`, JSON-схема файла валидатора
+     не парсится, отсутствует обязательный config) → `raise ValueError`
+     → orchestrator трактует как setup error → `ReviewOutcome(status=
+     "failed", report_path=None)`. Тот же путь, что у malformed YAML в
+     Phase 2 и у broken regex в Phase 3. Это ошибка КОДА/КОНФИГА, не
+     данных.
+  2. **LLM-output schema failure** (3a сгенерировал JSON, который не
+     удовлетворяет declared schema — отсутствует required field,
+     неправильный тип, нарушены обязательные инварианты вроде
+     `entity_id` уникальности) → НЕ `raise`. Это **recoverable
+     generation failure**: orchestrator перепрогоняет 3a с указанием,
+     какие поля не сошлись (стандартный retry-loop). На исчерпании
+     попыток — `failed` без артефакта (T4/T12 из rev. 3). M1
+     возвращает специальную форму outcome для этого кейса (например,
+     `M1ValidationOutcome.schema_violation: SchemaViolation | None`),
+     либо отдельная функция `parse_and_validate_schema()` поднимает
+     `SchemaViolationError`, который orchestrator ловит и
+     интерпретирует как retry signal. НЕ путать с #1: 3a выдал плохой
+     JSON — это поведение модели, не баг в коде валидатора.
+  3. **Validation finding** (sum >100% без оговорки, duplicate
+     `entity_id` через alias-set match, double-counting круга) → JSON
+     валиден структурно, но нарушает domain rule. Возвращается как
+     `M1ValidationFinding` с `blocking` ИЛИ `non-blocking`, в
+     зависимости от severity и природы ошибки (например, sum mismatch
+     с явным [INFERRED]-тегом — non-blocking medium; без оговорки —
+     blocking high). Конвертируется в `ConsistencyIssue` для
+     reporting; gating-флаг решает, блокировать ли 3b.
+  4. **Parser uncertainty** (нестандартный формат поля, поле
+     частично парсится, есть сомнения) → НЕ `raise`, НЕ blocking.
+     Возвращается как non-blocking medium `M1ValidationFinding` с
+     явной формулировкой неуверенности, ИЛИ warning-лог + продолжить
+     best-effort. Если артефакт можно сохранить — сохранить с issue,
+     не падать. При сомнениях между #3 и #4 склоняться к #4 (issue,
+     не blocking).
+
+- **T8. Reporting integration M1 issues — через `precomputed_issues`
+  параметр `run_consistency_review`.** Это ТОЛЬКО bridge для unified
+  отчётности; основная блокирующая роль M1 живёт внутри Stage 3
+  (см. архитектурное правило выше). Phase 4 расширяет сигнатуру:
+
+  ```python
+  def run_consistency_review(
+      *,
+      stage_id: str,
+      artifact_path: Path,
+      args: Namespace,
+      logger: logging.Logger,
+      prompts_dir: Path,
+      rule_packs_dir: Path,
+      glossary_path: Path,
+      precomputed_issues: Iterable[ConsistencyIssue] = (),  # NEW
+  ) -> ReviewOutcome:
+  ```
+
+  Имя параметра `precomputed_issues` (а не общее `extra_issues`)
+  выбрано осознанно: контракт — это issues, которые уже произведены
+  ДРУГИМ детерминированным актуатором (M1 validator) ДО вызова
+  Stage 8a. Это не generic dump для произвольных issue из любого
+  места кода — иначе функция со временем превратится в свалку. Если
+  в Phase 5+ появятся новые источники (например, citation validator),
+  они должны идти по тому же контракту: «детерминированный pre-stage
+  actuator, выход уже типизирован как `ConsistencyIssue`».
+
+  Stage 3 orchestrator:
+
+  ```python
+  # ── Primary M1 role: gating between 3a JSON and 3b markdown. ──────
+  m1_outcome: M1ValidationOutcome = validate_stage_3_entities(
+      stage_3_json_path, logger=logger
+  )
+  if m1_outcome.blocking_findings:
+      # 3a output is unsafe to render. Per T4/T12: retry 3a with
+      # explicit feedback about which findings blocked, up to N
+      # attempts. On exhaust, return failed without artifact (Stage 8a
+      # is not invoked in this branch — there is no markdown to review).
+      ...
+  stage_3_md_path = render_3b(stage_3_json_path, ...)
+
+  # ── Secondary M1 role: surface validation findings in report. ─────
+  m1_issues: list[ConsistencyIssue] = m1_findings_to_issues(m1_outcome)
+  outcome = run_consistency_review(
+      stage_id="stage_3",
+      artifact_path=stage_3_md_path,
+      ...,
+      precomputed_issues=m1_issues,
+  )
+  ```
+
+  Внутри `run_consistency_review`: `merged = dedup_issues(
+  list(precomputed_issues) + regex_issues + llm_issues)`. M1 — первый
+  в списке, поэтому primary в дедупе. Precedence: m1_validator >
+  regex > llm. M1 выводы детерминированы и структурны — при коллизии
+  с LLM на той же цитате M1 narrative/severity побеждают.
+
+  Важно: `m1_findings_to_issues` НЕ фильтрует blocking-findings —
+  они тоже идут в отчёт (см. `reportable_findings` свойство в T7).
+  Если blocking-finding устранён ретраем 3a — он не попадёт в
+  `m1_outcome` следующего прогона; если retry исчерпан и stage
+  failed без артефакта — `run_consistency_review` не вызывается, и
+  findings уже отражены в логах ретраев + в Stage 3 failure-протоколе.
+
+- **T9. Skip-условие в `run_consistency_review` после T3.** Phase 4
+  очищает `llm_check_prompt` у `NUMERIC_001` в `stage_3.yaml` (T3 из
+  rev. 3). Если параллельно `forbidden_pattern` остаётся пустым (а он
+  останется — для NUMERIC мы НЕ заполняем regex), то NUMERIC_001
+  перестаёт быть active actuator-ом в `_pattern_active_rules` /
+  `_llm_active_rules`. Это OK: M1 issues для NUMERIC всё равно
+  попадают через `precomputed_issues`, минуя active-actuator filter.
+  Но существующий pre-flight `if not pattern_rules and not llm_rules:
+  return skipped` нужно ОСТАВИТЬ С ОГОВОРКОЙ: skip только когда И
+  `precomputed_issues` пуст. Иначе M1-only стадия (где все
+  llm_check_prompt опустошены) даст skipped status, и M1 issues
+  потеряются. Конкретно:
+
+  ```python
+  precomputed_list = list(precomputed_issues)
+  if not pattern_rules and not llm_rules and not precomputed_list:
+      return ReviewOutcome(status="completed", skipped=True, ...)
+  ```
+
+  Тест — обязательная часть Phase 4 acceptance.
+
+- **T10. Sanity-check Report и Source-метка для M1.** Уже работает
+  «бесплатно» в рендере — `**Source:** \`{issue.source}\`` подставит
+  `m1_validator`. Никаких изменений в `render_sanity_report` не
+  требуется. Локализация label-ов остаётся прежней.
+
+- **T11. Cache-key Stage 8a не меняется.** M1 живёт ВНЕ
+  `compute_review_cache_key` — это input от orchestrator, не часть
+  cleanroom review. Cached LLM response остаётся валидным даже если
+  M1 выдал новые issues. Это by design: LLM ревью кэшируется отдельно
+  от M1 validator, который сам быстрый и детерминированный.
+
+- **T12. Failure mode без артефакта (T4 из rev. 3) — уточнённый
+  возврат.** Если 3a выдал невалидный JSON и retry не помог, Stage 3
+  возвращает orchestrator-у sentinel «no artifact, no review». В этом
+  случае `run_consistency_review` НЕ должен вызываться вообще —
+  artifact-сайд эффекты (banner, report) некому применять. Прописать
+  в Stage 3 контракте: «при отсутствии markdown артефакта Stage 8a
+  пропускается, stage status = failed».
+
+### Phase 5 — Stage 8b (auto-patch) — обновлённый план
+
+Уточнения rev. 3 остаются в силе. Дополнения, мотивированные Phase 3:
+
+- **T13. Auto-patch и regex-only issues.** Phase 3 issues с
+  `source="regex"` имеют ПУСТОЙ `suggested_fix` по построению (regex
+  не синтезирует текст правки). Phase 3 дедуп мерджит LLM
+  `suggested_fix` в regex-primary; для случаев, когда LLM актуатор
+  отсутствует (pattern-only стадия или LLM не нашёл этот же quote),
+  `suggested_fix` остаётся пустым.
+
+  Решение для Phase 5:
+
+  - **Вариант A (рекомендован):** auto-patch ПРОПУСКАЕТ regex-only
+    issues без `suggested_fix`. Они остаются в Sanity-check Report,
+    но не патчатся. В `Patch Diff.md` появляется строка `skipped:
+    rule_id (regex-only, no suggested_fix)`. Пользователь видит, что
+    issue не закрыт.
+  - **Вариант B:** добавить опциональное поле `suggested_fix_template`
+    в rule pack (на rule, не на issue). M5-light подставляет шаблон в
+    `suggested_fix` при создании issue. Требует обновления
+    `forbidden_pattern`-rule schema и YAML-валидации.
+
+  Вариант A проще и не требует расширения rule pack schema; принять
+  его как default Phase 5. Вариант B — если на реальных прогонах
+  обнаружится, что AUTHORITY/METHODOLOGY regex-only часто не имеют
+  LLM-парного issue и пользователю реально нужны патчи.
+
+- **T14. M1-issue auto-patch — отдельный кейс, ПО УЗКОЙ ВЫБОРКЕ
+  правок.** Соблазн «детерминированно поправить таблицу долей»
+  опасен: если 3a JSON содержит неверные доли, валидатор знает только
+  что сумма не сходится, но НЕ знает, какая строка ошибочна. Авто-
+  пересчёт ownership structure без источника → patcher изобретает
+  факты, потом banner снят и пользователь думает, что проблема
+  закрыта. Это хуже, чем оставить issue в отчёте.
+
+  Поэтому Phase 5 deterministic patcher для M1-issues применяется
+  **только в очень узких случаях**, где правка не требует знания
+  внешних фактов:
+
+  - удалить или закомментировать строку `Итого: NN%` (когда сумма
+    очевидно неверна и итог сам по себе — производное от строк выше);
+  - добавить inline-note рядом с расходящейся таблицей:
+    «⚠️ сумма долей = {actual}%, требует ручной проверки»;
+  - drop явно дублирующейся строки entity (когда M1 уже подтвердил
+    дубликат через alias-set match и обе строки имеют идентичные
+    долю/роль).
+
+  НЕ применяется: пересчёт долей, переназначение entity_id, замена
+  имён, добавление «недостающего» entity. Эти случаи остаются issue
+  в Sanity-check Report без авто-правки; пользователь правит вручную.
+
+  Это значит, у Phase 5 patcher-а минимум три ветки: LLM
+  `suggested_fix`-based (для llm/regex с merged fix), regex-only skip
+  (T13), M1 deterministic patch ПО ALLOWLIST правок (узкая выборка
+  выше; всё, что не в allowlist, не патчится).
+
+- **T15. Post-patch re-review (rev. 3) уже учитывает обе ветки.**
+  Re-run `run_consistency_review` после патча прогоняет regex + LLM
+  + (после T8) M1 — если патч ввёл новое нарушение в любом из трёх
+  актуаторов, оно появится в обновлённом отчёте, banner будет
+  пересоздан.
+
+### Phase 6 — Stage 8c (evidence spot-check) — обновлённый план
+
+Уточнения rev. 3 остаются в силе. Точечные дополнения:
+
+- **T16. Phase 3 не повлияла на список `requires_source_check: true`.**
+  AUTHORITY_001 и METHODOLOGY_001, для которых Phase 3 заполнил
+  `forbidden_pattern`, оба имеют `requires_source_check: false` — они
+  про внутреннюю логику и feasibility, не про факт-чек по источнику.
+  Текущий gap-анализ rev. 3 остаётся валиден без правок.
+
+- **T17. M5-light regex-issues могут стать кандидатами Phase 6, если
+  в будущем флаг `requires_source_check: true` появится у
+  pattern-active правила.** Phase 6 должен фильтровать кандидатов
+  по `(severity == "high") AND requires_source_check`, не по
+  `source`. То есть и LLM, и regex, и M1 issues с этим флагом —
+  кандидаты. Phase 6 имплементация: при сборке `evidence_candidates`
+  не делать `if issue.source == "llm"` — оно невалидно после Phase 3.
+
+### Phase 6+ — операционные доработки (опционально)
+
+Не блокирующее, но стоит зафиксировать как backlog:
+
+- **Overlap-based dedup.** Phase 3 дедуп использует exact
+  `normalized_quote`. Реальные пары regex/LLM issues часто имеют
+  разной длины quote («Т-Технологии отзовут банковскую лицензию» от
+  regex vs «Если Т-Технологии отзовут банковскую лицензию у Точки»
+  от LLM). Они НЕ схлопываются текущим дедупом — в отчёте появляется
+  два issue на rule с разными substring-quote. Если шум станет
+  заметным после нескольких реальных прогонов Stage 6, добавить
+  substring-overlap дедуп: если normalized quote одного является
+  подстрокой другого, merge с приоритетом более узкого (regex по
+  построению) как primary. Реализация — расширение `dedup_issues()`,
+  не отдельной функцией.
+
+- **Hardcoded entity tokens в regex whitelist — оставить как есть до
+  устойчивого dynamic alias extraction.** AUTHORITY_001 /
+  METHODOLOGY_001 содержат `т[\-‑\s]?технологи\w*` как fixture-specific
+  precision boost. Соблазн «после Phase 4 заменить на alias-list из
+  M1 JSON» преждевременен: до тех пор, пока dynamic alias extraction
+  не доказано устойчиво работает на разнообразных prod-прогонах,
+  удалять hardcoded token нет смысла — он повышает recall на
+  известном дефекте и почти не создаёт FP (`т[\-‑\s]?технологи` —
+  специфическая морфема, шансов случайного матча мало).
+
+  Стратегия: hardcoded и dynamic whitelist СОСУЩЕСТВУЮТ. Phase 4 (если
+  доберёмся до alias-list extraction) генерирует regex-расширения из
+  M1 JSON, ДОПОЛНЯЯ статический whitelist, а не заменяя его. Удаление
+  hardcoded — только после нескольких prod-прогонов с компаниями,
+  где dynamic alias extraction отработал корректно.
+
+  Расширение whitelist на другие материнские холдинги (Сбер, ВТБ,
+  Газпромбанк) — точечно и по факту, при первой реальной встрече
+  такого кейса в Stage 6 артефакте.

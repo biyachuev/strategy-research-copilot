@@ -33,16 +33,22 @@
 #   METHODOLOGY_*          — методология (сравнение по разной базе и т.п.)
 #   CITATION_*             — несуществующие/несоответствующие footnotes
 
-version: 2
+version: 3
 schema_version: 1
 glossary: prompts/_glossary_authorities.md
 notes: |
+  Phase 3 — M5-light активирован для Stage 6. forbidden_pattern заполнен
+  для AUTHORITY_001 и METHODOLOGY_001 в stage_6.yaml (тот же regex —
+  authority misattribution и falsifier feasibility пересекаются на одной
+  цитате). Остальные правила Stage 6, а также Stage 3/5, в Phase 3
+  forbidden_pattern не получили (UNKNOWN_SPECIFICITY — regex хрупкий;
+  NUMERIC — закроется M1 в Phase 4; AUTHORITY_002/003 — вторая итерация).
+
   Phase 2 — Stage 8a активирован. llm_check_prompt заполнен для
   fixture-covered правил (AUTHORITY_001, ENTITY_001, NUMERIC_001,
   UNKNOWN_SPECIFICITY_001, METHODOLOGY_001) в stage_3.yaml и
   stage_6.yaml. Stage 5 в Phase 2 — wired-but-disabled (по умолчанию
-  не активен; включается через --review-stage-5). M5-light
-  (forbidden_pattern для Stage 6) — Phase 3.
+  не активен; включается через --review-stage-5).
 
   Cache-key Stage 8a (см. stages_review.compute_review_cache_key)
   включает raw YAML rule pack целиком, поэтому любое изменение этого
