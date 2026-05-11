@@ -11,7 +11,9 @@
 | Phase 5 PR-1 (Stage 8b annotation auto-patch) | done (commit `ef0d29e` + T44 fix `300abe2` + T47 microfix `5075c04`) | [Phase 5 — Stage 8b (auto-patch) — переработанный план](#phase-5--stage-8b-auto-patch--переработанный-план) |
 | Phase 5 PR-2 (`m1_json_patch`) | **deferred per T48** — wait-for-observed-T20-safe-case; on 3 Phase 4 calib runs + Phase 4.6 N=1 + partial N=2 this case has not appeared | [T20 policy](#phase-5--stage-8b-auto-patch--переработанный-план) |
 | Phase 6 | open | [Phase 6 — Stage 8c — без изменений после Phase 4](#phase-6--stage-8c--без-изменений-после-phase-4) |
-| **Next priority** | **end-to-end pipeline completion with current guards (T48)** — drive a full run to the final Playing-to-Win artifact on a clean company; rule-pack maintenance only for high-signal recurring findings | [Robust completion mode / roadmap reset](#robust-completion-mode--roadmap-reset-t48-2026-05-11) |
+| T48 e2e acceptance — N=1 (X5 Group) | **PASS (2026-05-11)** — pipeline reached final Playing-to-Win artifact; guards surfaced 5 medium findings, 0 blocks; see T49 | [T49 — X5 N=1 outcome](#t49--x5-n1-outcome-2026-05-11-and-follow-ups) |
+| F1 — Stage 7 freshness check excludes downstream artifacts | **done (2026-05-11)** — Sanity-check Report / Patch Diff / strategy file itself filtered out of source-material scan; 3 regression tests; verified on X5 workdir (warning suppressed); pytest 312 passed | [T49 — X5 N=1 outcome](#t49--x5-n1-outcome-2026-05-11-and-follow-ups) |
+| **Next priority** | second clean e2e run на другой компании (N=2). После N=2/N=3 — решение по UNKNOWN_SPECIFICITY_001 promotion. D1 deferred. | [T49 — X5 N=1 outcome](#t49--x5-n1-outcome-2026-05-11-and-follow-ups) |
 
 **Дата:** 2026-05-11 (rev. 5.5 — **roadmap reset to Robust completion mode (T48)**: pivot from "expand deterministic validator surface" to "stabilize end-to-end completion with current guards". New deterministic guards only when **recurring + deterministic + low FP + blocks real user trust**; otherwise findings stay report/annotation-only. Phase 4.6 → paused/deferred (Phase 4.6 calibration итог: N=1 Точка Банк + partial N=2 МТС Банк дали по одному T41 candidate _разных классов_ — METHODOLOGY и NUMERIC unit-mix; recurring pattern не выявлен; OZON degenerated, исключён из выборки); Phase 5 PR-2 `m1_json_patch` → deferred until first observed T20-safe case; Stage 8b stays annotation-only by default; next priority = e2e pipeline completion. См. секцию «Robust completion mode / roadmap reset». Rev. 5.4 — Phase 4.6 calibration N=1 (Точка Банк): T41 distribution не достиг T42 порога, METHODOLOGY candidate подтверждён, requested +2 prod Stage 5 runs; side-finding (footnote numbering gap) закрыт T47 как opt-in регекс в `validate_citation_artifact`, активен только в Stage 8b pre/post. Rev. 5.3 — calibration notes после 3 prod-прогонов Phase 4.1.5 (OZON / МТС Банк / Точка Банк): M1 exact-only зафиксирован как design choice, Phase 4.5 откладывается с переформулировкой scope, Phase 4.6 gated by Stage 5 calib runs, Phase 5 — annotation/markdown-note-first. См. секцию «Phase 4 prod calibration findings (rev. 5.3)».)
 **Контекст:** анализ артефакта `Runs/Точка Банк/Org Structure (Hypothesis) Точка Банк.md` выявил 8 классов внутренних нестыковок (двоение юр. лиц, сумма долей >100%, double-counting кругов, приписывание акционеру полномочий регулятора и пр.). Cессия Codex параллельно обнаружила тот же класс ошибки в Stage 6 (falsifier про отзыв лицензии «Т-Технологиями»). Текущий пайплайн содержит preflight self-check внутри `prompts/stage_6_strategy_generation.md` (это не отдельный LLM-критик, а silent-аудит внутри того же generation call — фактически реализация M3 в одной стадии), но ни структурного промежуточного представления, ни независимого ревью нет.
@@ -135,6 +137,120 @@ deterministic validator surface. После этого — открытый Phas
 как **historical record архитектурного плана**. Top-level приоритет для
 следующей сессии — **end-to-end pipeline completion, not new guard
 development**.
+
+---
+
+## T49 — X5 N=1 outcome (2026-05-11) and follow-ups
+
+**Verdict: T48 PASS.** Первый clean end-to-end run на X5 Group дошёл до
+финального Playing-to-Win артефакта (`Strategy (Hypothesis) X5 Group.md`,
+766 строк, 92 KB). Stage 1→2→3→5→6→7→8 завершились без spurious блокировок;
+все 5 surfaced findings — medium (0 high), routed как review-only patch
+diffs / sanity reports. Stage 4 disabled by args (не блок).
+
+**Artifact:** `Runs/X5 Group/` — сохранён как **N=1 calibration record,
+NOT как regression fixture** (per user Q3 decision: fixtures фиксировать
+только после N=2/N=3, чтобы не закрепить случайности одного документа).
+
+### N=1 findings inventory
+
+| # | Stage | Rule | Severity | Source | Класс (по T48 4 criteria) |
+|---|---|---|---|---|---|
+| 1 | 3 | NUMERIC_001 | medium | m1_validator | shareholders sum 59.29% != 100% (disclaimer present, non-blocking) — корректное поведение, но patcher route выдал `quote anchor not located` → no-op (см. D1) |
+| 2 | 6 | NUMERIC_001 | medium | llm | range-target «₽4,6–4,7 трлн» без «от A к Y к {year}» framing — корректный recurring finding |
+| 3 | 6 | NUMERIC_001 | medium | llm | range-target «9 000–10 000 к 2028» (11% spread) — корректный recurring finding |
+| 4 | 6 | UNKNOWN_SPECIFICITY_001 | medium | llm | «P&L Чижика не раскрыт» (Unknowns) vs «ROI до +50%» (substantive) без [INFERRED] — high signal/noise |
+| 5 | 6 | UNKNOWN_SPECIFICITY_001 | medium | llm | «Кто несёт расходы на кешбэк — неизвестно» vs definite claim о субсидии X5 — high signal/noise |
+
+**Side observations (not guard findings):**
+- Stage 5 citation-repair retry сработал по дизайну (20 validation issues
+  → retry с расширенным source-set → success). Latency ~14 min на Stage 5
+  на 23 источниках — операционное наблюдение, под rule-pack maintenance
+  не подпадает.
+- Stage 7 freshness warning «Strategy file is older than newest source
+  material» — **false positive** от downstream artefacts (Sanity Report,
+  Patch Diff пишутся **после** Strategy.md → их mtime новее). См. F1.
+
+### F1 — Freshness check noise reduction (done, 2026-05-11)
+
+**Status:** **done.** [stages.py:3183-3214](../stages.py) — Stage 7
+freshness guard теперь пропускает downstream pipeline artefacts при
+сканировании source materials:
+- strategy file itself (`src == strategy_path`);
+- `* Sanity-check Report.md` (suffix match);
+- `* Patch Diff.md` (suffix match).
+
+`Analytics/` (Strategy Confidence + Facts and Figures) и `_processing/`
+уже исключались через `collect_materials(... exclude_dirs={DIR_ANALYTICS})`
++ default skip в `collect_materials`.
+
+**Tests:** 3 регрессии в `tests/test_coverage_expansion.py`:
+- `test_stage7_freshness_ignores_sanity_report` — sanity report
+  newer than strategy → no warning.
+- `test_stage7_freshness_ignores_patch_diff` — patch diff newer
+  than strategy → no warning.
+- `test_stage7_freshness_still_warns_when_real_source_newer_than_downstream` —
+  real source newer than strategy → warning fires AND names the
+  real source (`src.md`), not the downstream artifact.
+
+Существующий positive-case тест (`test_stage7_warns_when_strategy_older_than_materials`)
+сохранён без изменений. Pytest: 312 passed (было 309 до F1).
+
+**Acceptance:** прогон Stage 7 на сохранённом X5 workdir
+(`Runs/X5 Group/`) с фиксом — warning suppressed.
+
+**Rationale:** deterministic FP warning от собственных downstream
+выходов pipeline (Sanity Report + Patch Diff пишутся после Strategy.md
+в Stage 8a/8b), не от реальных stale materials. Noise reduction под
+T48 principles.
+
+**Что осталось вне scope (intentionally):** не трогаем сам алгоритм
+freshness check; не reorder pipeline stages; не добавляем severity
+levels.
+
+### D1 — M1 findings need structural locator for Stage 8b annotation (deferred)
+
+**Status:** **deferred maintenance** (per user Q1 decision) — backlog,
+реализовывать только если повторится на N=2/N=3 ИЛИ если планируется
+`--apply-patches` в проде для m1_validator findings.
+
+**Defect:** M1 validator findings format (Stage 3, see X5 Org Structure
+finding #1) не содержит literal quote anchor, который Stage 8b patcher
+может найти в markdown артефакте. Результат — `m1_markdown_note` route
+возвращает `quote anchor not located` → no-op patch. Сейчас безвредно в
+`--review-only` (поведение по умолчанию), но в `--apply-patches` режиме
+silently сгенерирует no-op annotation вместо вставки у соответствующей
+table-row / shareholder-record.
+
+**Возможные решения (для будущей реализации):**
+1. M1 validator эмиттит structural locator (e.g. `{"table": "shareholders",
+   "row_field": "share_pct_sum"}`) вместо/в дополнение к literal quote.
+2. Stage 8b patcher принимает structural locator как fallback после
+   failed literal-quote lookup.
+3. Renderer 3b sanity report добавляет stable anchor comments
+   (`<!-- M1_ANCHOR: shareholders_sum -->`) у соответствующих позиций, и
+   patcher использует их.
+
+**Acceptance bar для подъёма из backlog:** наблюдение того же класса
+на N=2 prod e2e run ИЛИ explicit plan включить `--apply-patches` для
+m1 findings в проде.
+
+### Pending decisions (require more data)
+
+- **UNKNOWN_SPECIFICITY_001 promotion to HIGH severity** — N=1 на X5
+  показал 2 крепких contradiction-findings (P&L Чижика, кешбэк payer).
+  Это near-universal LLM failure mode на длинных strategy docs. Решение
+  по promotion отложено до N=2/N=3 (per user priority list).
+- **NUMERIC_001 range-target detector** — после N=2/N=3 рассмотреть, нет
+  ли смысла предфильтра regex'ом по range-numeric + отсутствию framing
+  фразы, чтобы сэкономить LLM-вызовы на части кейсов. Сейчас не actionable.
+
+### Priority order (per user, post-T49)
+
+1. ~~**F1** — freshness false-warning fix~~ **done (2026-05-11)**.
+2. **D1** — записан как deferred backlog; не реализовывать без триггера.
+3. **N=2 clean e2e run** на другой компании (расширение calibration). **← next**
+4. После N=2/N=3 — решение по UNKNOWN_SPECIFICITY_001 → HIGH promotion.
 
 ---
 

@@ -1000,6 +1000,92 @@ def test_stage7_warns_when_strategy_older_than_materials(
     assert any("older than newest source material" in r.message for r in caplog.records)
 
 
+def _make_stage7_workdir(tmp_path):
+    import os
+
+    strategy = tmp_path / "Strategy (Hypothesis) TestCo.md"
+    strategy.write_text(
+        "## Winning Aspiration\n\nExpand.[^1]\n\n[^1]: [DECLARED] `src.md`, page 1\n",
+        encoding="utf-8",
+    )
+    src = tmp_path / "src.md"
+    src.write_text("source", encoding="utf-8")
+    (tmp_path / "sources.json").write_text(
+        json.dumps({"files": [{"filename": "src.md", "source_tier": 1,
+                                "document_type": "strategic_doc", "domain": "example.com",
+                                "published_year": 2025}]}),
+        encoding="utf-8",
+    )
+    # Make strategy and source share the same mtime, then bump downstream artifacts later.
+    base_ts = strategy.stat().st_mtime
+    os.utime(src, (base_ts, base_ts))
+    return strategy, base_ts
+
+
+def test_stage7_freshness_ignores_sanity_report(tmp_path, make_args, caplog):
+    import os
+
+    strategy, base_ts = _make_stage7_workdir(tmp_path)
+    sanity = tmp_path / "Strategy (Hypothesis) TestCo Sanity-check Report.md"
+    sanity.write_text("report", encoding="utf-8")
+    os.utime(sanity, (base_ts + 3600, base_ts + 3600))
+
+    args = make_args(tmp_path)
+    logger = logging.getLogger("test_stage7_sanity_ignored")
+    with caplog.at_level(logging.WARNING, logger="test_stage7_sanity_ignored"):
+        result = stage_mod.stage_7_confidence(args, logger)
+
+    assert result is not None
+    assert not any(
+        "older than newest source material" in r.message for r in caplog.records
+    )
+
+
+def test_stage7_freshness_ignores_patch_diff(tmp_path, make_args, caplog):
+    import os
+
+    strategy, base_ts = _make_stage7_workdir(tmp_path)
+    patch_diff = tmp_path / "Strategy (Hypothesis) TestCo Patch Diff.md"
+    patch_diff.write_text("diff", encoding="utf-8")
+    os.utime(patch_diff, (base_ts + 3600, base_ts + 3600))
+
+    args = make_args(tmp_path)
+    logger = logging.getLogger("test_stage7_patchdiff_ignored")
+    with caplog.at_level(logging.WARNING, logger="test_stage7_patchdiff_ignored"):
+        result = stage_mod.stage_7_confidence(args, logger)
+
+    assert result is not None
+    assert not any(
+        "older than newest source material" in r.message for r in caplog.records
+    )
+
+
+def test_stage7_freshness_still_warns_when_real_source_newer_than_downstream(
+    tmp_path, make_args, caplog
+):
+    import os
+
+    strategy, base_ts = _make_stage7_workdir(tmp_path)
+    # Real source is newer than strategy (should warn)…
+    src = tmp_path / "src.md"
+    os.utime(src, (base_ts + 7200, base_ts + 7200))
+    # …even when a downstream artifact is also newer (must not mask the real signal).
+    sanity = tmp_path / "Strategy (Hypothesis) TestCo Sanity-check Report.md"
+    sanity.write_text("report", encoding="utf-8")
+    os.utime(sanity, (base_ts + 3600, base_ts + 3600))
+
+    args = make_args(tmp_path)
+    logger = logging.getLogger("test_stage7_real_source_wins")
+    with caplog.at_level(logging.WARNING, logger="test_stage7_real_source_wins"):
+        result = stage_mod.stage_7_confidence(args, logger)
+
+    assert result is not None
+    warnings = [r.message for r in caplog.records if "older than newest source material" in r.message]
+    assert warnings, "Real source newer than strategy must still trigger freshness warning"
+    assert any("src.md" in m for m in warnings), \
+        f"Warning must name the real source, not a downstream artifact; got: {warnings}"
+
+
 # ── T4: Pass 1 fault tolerance + extract caching ──────────────────────────────
 
 

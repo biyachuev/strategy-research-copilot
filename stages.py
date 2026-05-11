@@ -3188,6 +3188,15 @@ def stage_7_confidence(args: Namespace, logger: logging.Logger) -> Path | None:
         newest_source_mtime = 0.0
         newest_source: Path | None = None
         for src in source_materials:
+            # Skip downstream pipeline artifacts and the strategy file itself:
+            # Sanity-check Reports and Patch Diffs are written by Stage 8a/8b
+            # after Strategy.md, so they would always look newer than the corpus.
+            if src == strategy_path:
+                continue
+            if src.name.endswith(" Sanity-check Report.md"):
+                continue
+            if src.name.endswith(" Patch Diff.md"):
+                continue
             try:
                 m = src.stat().st_mtime
             except OSError:
