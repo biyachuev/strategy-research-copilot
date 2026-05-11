@@ -1,20 +1,140 @@
 # Consistency Guards — Proposal & Requirements
 
-## Roadmap (rev. 5.3)
+## Roadmap (rev. 5.5)
 
 | Phase | Status | Anchor |
 |---|---|---|
 | Phase 1-4 + 4.1.5 | done (commits referenced in `.ai-sessions.md`) | [Phase 4 plan](#phase-4--m1-структурный-json-для-stage-3--обновлённый-план) · [Phase 4.1.5 plan](#phase-415--3a-payload-persistence-next-concrete-change-after-phase-4) |
 | Phase 4 calibration (rev. 5.3) | done — T33-T34 closed; T35-T37 decided as paused/blocked/recommended | [Phase 4 prod calibration findings](#phase-4-prod-calibration-findings-rev-53-2026-05-10) |
 | Phase 4.5 | deferred (T35: superseded scope, при возврате — переоформить как «prose contradiction detector») | [Phase 4.5 — deterministic «no prose-only facts» check](#phase-45--deterministic-no-prose-only-facts-check) |
-| Phase 4.6 | blocked by Stage 5 calib runs (T36) | [Phase 4.6 — M1 для Stage 5](#phase-46--m1-для-stage-5-не-блокирует-phase-5) |
-| Phase 5 | open, recommended next (annotation-first per T37; шаблоны кейсов в T38) | [Phase 5 — Stage 8b (auto-patch) — переработанный план](#phase-5--stage-8b-auto-patch--переработанный-план) |
+| Phase 4.6 | **paused/deferred per T48** (Robust completion mode) — N=1 + partial N=2 did not meet T42 «≥2/3 same T41 class» bar; do not start without stronger evidence | [Phase 4.6 — M1 для Stage 5](#phase-46--m1-для-stage-5-не-блокирует-phase-5) |
+| Phase 5 PR-1 (Stage 8b annotation auto-patch) | done (commit `ef0d29e` + T44 fix `300abe2` + T47 microfix `5075c04`) | [Phase 5 — Stage 8b (auto-patch) — переработанный план](#phase-5--stage-8b-auto-patch--переработанный-план) |
+| Phase 5 PR-2 (`m1_json_patch`) | **deferred per T48** — wait-for-observed-T20-safe-case; on 3 Phase 4 calib runs + Phase 4.6 N=1 + partial N=2 this case has not appeared | [T20 policy](#phase-5--stage-8b-auto-patch--переработанный-план) |
 | Phase 6 | open | [Phase 6 — Stage 8c — без изменений после Phase 4](#phase-6--stage-8c--без-изменений-после-phase-4) |
+| **Next priority** | **end-to-end pipeline completion with current guards (T48)** — drive a full run to the final Playing-to-Win artifact on a clean company; rule-pack maintenance only for high-signal recurring findings | [Robust completion mode / roadmap reset](#robust-completion-mode--roadmap-reset-t48-2026-05-11) |
 
-**Дата:** 2026-05-11 (rev. 5.4 — Phase 4.6 calibration N=1 (Точка Банк): T41 distribution не достиг T42 порога, METHODOLOGY candidate подтверждён, требуется +2 prod Stage 5 runs (OZON/МТС) до go/no-go. Side-finding (footnote numbering gap) закрыт T47 как opt-in регекс в `validate_citation_artifact`, активен только в Stage 8b pre/post. Rev. 5.3 — calibration notes после 3 prod-прогонов Phase 4.1.5 (OZON / МТС Банк / Точка Банк): M1 exact-only зафиксирован как design choice, Phase 4.5 откладывается с переформулировкой scope, Phase 4.6 gated by Stage 5 calib runs, Phase 5 — annotation/markdown-note-first. См. секцию «Phase 4 prod calibration findings (rev. 5.3)». Phase 1-4 + 4.1.5 реализованы; Phase 4.5 / 4.6 / 5 / 6 — open.)
+**Дата:** 2026-05-11 (rev. 5.5 — **roadmap reset to Robust completion mode (T48)**: pivot from "expand deterministic validator surface" to "stabilize end-to-end completion with current guards". New deterministic guards only when **recurring + deterministic + low FP + blocks real user trust**; otherwise findings stay report/annotation-only. Phase 4.6 → paused/deferred (Phase 4.6 calibration итог: N=1 Точка Банк + partial N=2 МТС Банк дали по одному T41 candidate _разных классов_ — METHODOLOGY и NUMERIC unit-mix; recurring pattern не выявлен; OZON degenerated, исключён из выборки); Phase 5 PR-2 `m1_json_patch` → deferred until first observed T20-safe case; Stage 8b stays annotation-only by default; next priority = e2e pipeline completion. См. секцию «Robust completion mode / roadmap reset». Rev. 5.4 — Phase 4.6 calibration N=1 (Точка Банк): T41 distribution не достиг T42 порога, METHODOLOGY candidate подтверждён, requested +2 prod Stage 5 runs; side-finding (footnote numbering gap) закрыт T47 как opt-in регекс в `validate_citation_artifact`, активен только в Stage 8b pre/post. Rev. 5.3 — calibration notes после 3 prod-прогонов Phase 4.1.5 (OZON / МТС Банк / Точка Банк): M1 exact-only зафиксирован как design choice, Phase 4.5 откладывается с переформулировкой scope, Phase 4.6 gated by Stage 5 calib runs, Phase 5 — annotation/markdown-note-first. См. секцию «Phase 4 prod calibration findings (rev. 5.3)».)
 **Контекст:** анализ артефакта `Runs/Точка Банк/Org Structure (Hypothesis) Точка Банк.md` выявил 8 классов внутренних нестыковок (двоение юр. лиц, сумма долей >100%, double-counting кругов, приписывание акционеру полномочий регулятора и пр.). Cессия Codex параллельно обнаружила тот же класс ошибки в Stage 6 (falsifier про отзыв лицензии «Т-Технологиями»). Текущий пайплайн содержит preflight self-check внутри `prompts/stage_6_strategy_generation.md` (это не отдельный LLM-критик, а silent-аудит внутри того же generation call — фактически реализация M3 в одной стадии), но ни структурного промежуточного представления, ни независимого ревью нет.
 
 Этот документ фиксирует два самосогласованных варианта реализации защитных мер и рекомендацию.
+
+---
+
+## Robust completion mode / roadmap reset (T48, 2026-05-11)
+
+После Phase 1-5 PR-1 и Phase 4.6 N=1 + partial N=2 калибровки проект
+явно поворачивает от парадигмы «expand deterministic validator surface»
+к парадигме **«stabilize end-to-end completion with current guards»**.
+Это product-level решение, зафиксированное как persistent design feedback,
+а не вывод из какого-либо отдельного нового finding.
+
+**Мотивация (T48 rationale):**
+- M1 findings почти не срабатывают в prod (3 Phase 4 calibration runs).
+- PR-2 `m1_json_patch` не встретил ни одного observed T20-safe case на 3
+  prod-прогонах + Phase 4.6 N=1 + partial N=2.
+- Phase 4.6 (M1-for-Stage-5) рискует стать хрупкой доменной ямой:
+  калибровка N=1 (Точка Банк) дала единственный METHODOLOGY candidate
+  одного класса; partial N=2 (МТС Банк) — единственный NUMERIC unit-mix
+  candidate другого класса. Это design-by-anecdote, не основа для
+  retry-loop архитектуры.
+- Review-only calibration необходима, но недостаточна; apply-mode полезен
+  в узком scope (markdown_note annotation), но **расширять auto-fix
+  surface опасно**.
+- Каждая новая компания вскрывает новые domain-specific inconsistencies;
+  гнаться за каждой новым validator'ом — runaway maintenance debt.
+- Я (product owner) **предпочитаю иметь некоторый уровень ошибок при
+  более устойчивой и основательной логике**, чем бесконечно подкручивать
+  pipeline под особенности Claude или новых компаний.
+
+### T48 design principles — adding new deterministic guards
+
+Новый deterministic guard добавляется **только когда выполнены ВСЕ**:
+
+1. **Recurring** — наблюдался в ≥2 prod-прогонах с одним и тем же
+   классом нарушения.
+2. **Deterministic** — проверка не требует LLM judgment (regex, schema,
+   structural compare).
+3. **Low false-positive** — откалиброван на prod artifacts; FP rate
+   измерен явно.
+4. **Blocks real user trust** — finding мог бы реально ввести читателя в
+   заблуждение, не просто эстетический miss.
+
+Дефолтная реакция на finding, который не проходит все 4 — **report /
+banner / annotation** в Stage 8a/8b output. Это вытесняет любую неявную
+посылку «каждый high/medium finding должен породить новый validator»;
+такой посылки в этом документе больше нет.
+
+### Hard gates that remain (no change to current code defaults)
+
+Текущие defaults в коде уже соответствуют T48; список hard gates **не
+расширяется**:
+
+- **Schema/config failures** — rule pack parse, `settings.json`, etc.
+- **Invalid generated JSON где JSON явно required by stage contract** —
+  Stage 3a (`validate_stage_3_entities`), Stage 5a if/when wired.
+- **Broken citation format / new citation regressions** —
+  `validate_citation_artifact` в Stage 5 finishing; Stage 8b T44 pre/post
+  diff-style regression check; T47 footnote numbering gap (Stage 8b only).
+- **Patcher regressions** — Stage 8b T44 (citation diff) + T47 (numbering
+  gap diff).
+- **Explicit `--strict-consistency` flag opt-in** — пользователь явно
+  переводит severity=high findings в blocking.
+
+### Domain inconsistencies — report-only by default
+
+Domain-specific inconsistencies (NUMERIC unit-mix, METHODOLOGY conflicts,
+period mismatch, currency mismatch, inferred-without-marker, и пр.) —
+**surfaced as Stage 8a findings + Stage 8b annotation в patched
+markdown**, но **НЕ становятся hard gates by default**. Они блокируют
+только при явном `--strict-consistency`.
+
+### Roadmap effect (что меняется в плане)
+
+- **Phase 4.6 (M1-for-Stage-5)** → **paused/deferred**. Не запускать
+  имплементацию без stronger evidence: ≥2 prod runs surfacing one and
+  the same deterministic-checkable T41 class with same recurring pattern.
+  Текущая выборка (N=1 + partial N=2 разных классов) этому bar не
+  соответствует. T39-T42 architectural plan остаётся как historical
+  record.
+- **Phase 5 PR-2 (`m1_json_patch`)** → **deferred until first observed
+  T20-safe case in prod**. Это «duplicate entity row, fully unreferenced,
+  JSON-resolvable» по определению T20. На 3 Phase 4 calibration runs +
+  Phase 4.6 partial calibration такой случай не встречался ни разу.
+  T20-T25 architectural записи остаются как historical record.
+- **Stage 8b** — остаётся **annotation-only by default** (`--review-only`).
+  `--apply-patches` для markdown-only annotation route остаётся explicit
+  opt-in.
+- **Rule-pack maintenance** — только для high-signal recurring issues
+  (см. 4 критерия выше), не для каждого нового one-off observation из
+  калибровки новой компании.
+
+### Next recommended step
+
+Прогнать full pipeline end-to-end на чистой компании с существующими
+guards активными, до final artifact (`Strategy Confidence ... .md` /
+final Playing-to-Win document). Acceptance: pipeline доходит до конца с
+acceptable quality. Findings из этого прогона feed in rule-pack
+maintenance под T48 principles, **не** в немедленное расширение
+deterministic validator surface. После этого — открытый Phase 6 (Stage
+8c evidence spot-check) рассматривается как следующий архитектурный шаг
+по тем же критериям T48.
+
+**T48 supersedes:**
+- Финальный bullet T37 «Phase 5 — следующий шаг (рекомендован)» и
+  «Phase 4.6 — заблокирован до Stage 5 calib runs» — заменены на «Phase 5
+  PR-1 done; Phase 5 PR-2 deferred; Phase 4.6 paused; next priority = e2e
+  completion».
+- Acceptance bullet в T36 «Phase 4.6 запускается after N=3 if ≥2/3 same
+  T41 class» — порог поднят до «recurring + deterministic + low FP +
+  blocks trust» (4 критерия).
+- Implicit предположение «каждый high/medium finding должен породить
+  новый validator», встречавшееся в Phase 1-3 framing — заменено на
+  «report-only by default».
+
+Эти отдельные T-теги (T36, T37, T20 policy, etc.) остаются в документе
+как **historical record архитектурного плана**. Top-level приоритет для
+следующей сессии — **end-to-end pipeline completion, not new guard
+development**.
 
 ---
 
@@ -910,19 +1030,31 @@ T20-T25 ниже формализуют эти три инварианта.
   лёгкий хвост Phase 4. Это уже большая фаза с собственным design
   pass. До тех пор — закрывается Stage 8a.
 
-**T36. Phase 4.6 — gated by Stage 5 calib runs** (open, partial):
+**T36. Phase 4.6 — paused/deferred per T48** (superseded by Robust
+completion mode):
 - Прогоны Phase 4.1.5 останавливались до Stage 5 (`Ctrl+C` после
   Stage 8a review). До 2026-05-11 calibration данных по Stage 5 не
   было.
-- **2026-05-11:** первая калибровочная пробежка по N=1 (Точка Банк).
-  Side-finding (footnote numbering gap) закрыт через T47. Основной
-  T41 distribution **не достиг T42 порога** (≥2-3 нарушения одного
-  типа); единственный METHODOLOGY candidate подтверждён пользователем
-  как реальный баг, но не воспроизводится без +N. См. секцию
-  «Phase 4.6 calibration status (2026-05-11, N=1)».
-- **Acceptance для запуска полноценного Phase 4.6:** +2 prod Stage 5
-  runs (OZON, МТС Банк через `orchestrator.py --from-stage 5`), потом
-  повторная калибровка на N=3, потом финальное go/no-go.
+- **2026-05-11 (single session):** калибровочная пробежка
+  на N=1 (Точка Банк, исторический prod артефакт) + partial N=2 (МТС
+  Банк, Stage 5 запущен в этой сессии — finished с citation locator
+  failure но контент 68KB пригоден). OZON попытки degenerated (LLM
+  заходил в edit-existing режим из-за уже лежавшего `Analytics/Facts
+  and Figures.md` от Phase 4 calib), 3-я попытка остановлена
+  пользователем — OZON не в калибровочной выборке. Side-finding
+  (footnote numbering gap, Точка Банк) закрыт через T47.
+- **Findings:** Точка Банк → 1 METHODOLOGY candidate (3,004 vs 8,53
+  млрд ₽ МСФО 2023, подтверждён пользователем). МТС Банк → 1 NUMERIC
+  unit-mix candidate (footnote `[^53]` "112 435 млрд" vs body "112,4
+  млрд"). **Разные классы**, recurring pattern across artifacts **не
+  выявлен**. См. подсекцию «Phase 4.6 calibration status (2026-05-11,
+  N=1 + partial N=2)» ниже для полных таблиц.
+- **Acceptance bar — обновлён под T48.** Историческое условие
+  «+2 prod Stage 5 runs (OZON, МТС Банк) → N=3 → ≥2/3 same T41 class»
+  заменено на T48 4 критерия: recurring (≥2 prod runs, same class) +
+  deterministic + low FP + blocks user trust. На текущей выборке
+  условие «recurring same class» не выполнено. Phase 4.6 paused — не
+  запускать без stronger evidence (см. T48).
 
 **T37. Phase 5 — annotation/markdown-note-first** (open, recommended next):
 - На 3 runs Stage 8a выдал findings, которые **в основном patch'аются
@@ -943,13 +1075,19 @@ T20-T25 ниже формализуют эти три инварианта.
   «fix everything». T22 transactional `m1_json_patch` остаётся в
   плане как rare path.
 
-**Из этого следует для приоритизации:**
-- Phase 5 — следующий шаг (рекомендован), но с подтверждённой
-  ориентацией на markdown_note + report-only, не JSON patch.
+**Из этого следует для приоритизации (superseded by T48, 2026-05-11):**
+- Phase 5 PR-1 (annotation auto-patch) — **done** (commits `ef0d29e` +
+  T44 fix `300abe2` + T47 microfix `5075c04`).
+- Phase 5 PR-2 (`m1_json_patch`) — **deferred per T48** до первого
+  observed T20-safe case в prod; на 3 Phase 4 calib runs + Phase 4.6
+  partial этот случай не встречался.
 - Phase 4.5 — отложить, при возврате — переоформить scope под prose
   contradiction.
-- Phase 4.6 — заблокирован до Stage 5 calib runs.
+- Phase 4.6 — **paused/deferred per T48** (см. Robust completion mode).
 - M1 не расширять fuzzy-логикой.
+- **Next priority — end-to-end pipeline completion** на чистой компании
+  с текущими guards, не expansion of deterministic validator surface.
+  См. T48 acceptance.
 
 ### Phase 4.5 — deterministic "no prose-only facts" check
 
@@ -1261,6 +1399,18 @@ annotation/report-first; routing table в T21 отражает это поряд
 
 ### Phase 4.6 — M1 для Stage 5 (НЕ блокирует Phase 5)
 
+> **Status (rev. 5.5, T48): paused/deferred.** Per Robust completion
+> mode roadmap reset (см. секцию T48), Phase 4.6 не запускается без
+> stronger evidence: ≥2 prod runs surfacing one and the same
+> deterministic-checkable T41 class with recurring pattern. N=1 (Точка
+> Банк) + partial N=2 (МТС Банк) дали ОДНУ candidate каждый — РАЗНОГО
+> класса (METHODOLOGY vs NUMERIC unit-mix); это не основа для retry-loop
+> архитектуры. T39-T42 architectural plan ниже остаётся как historical
+> record. Domain inconsistencies для Stage 5 — surfaced через Stage 8a
+> report + Stage 8b annotation, не через новый M1 retry-loop. Hard
+> gate на Stage 5 — только broken citation format (уже работает) и
+> `--strict-consistency`.
+
 > **Numbering note (rev. 5.3):** исходно этот блок имел теги T25-T28
 > (rev. 5), что коллидировало с Phase 5 / T25 `post_patch_status`
 > (rev. 5.2). В rev. 5.3 теги перенумерованы → **T39-T42** (Phase 5 /
@@ -1306,16 +1456,47 @@ Phase 4». После реализации Phase 4 паттерн стабили
   исчерпывается из-за упорства модели в alias-overlap) — сначала
   чинить Phase 4, потом расширять.
 
-#### Phase 4.6 calibration status (2026-05-11, N=1)
+#### Phase 4.6 calibration status (2026-05-11, N=1 + partial N=2)
 
-Первая калибровочная пробежка по единственному prod Stage 5 артефакту
-(`Runs/Точка Банк/_processing/stage_5_facts_initial_draft.md`, 23.5KB).
+Калибровка Phase 4.6 разбилась на два этапа в одной сессии 2026-05-11:
+
+**N=1 — Точка Банк (полноценный prod артефакт, исторически имевшийся).**
+`Runs/Точка Банк/_processing/stage_5_facts_initial_draft.md`, 23.5KB.
 Остальные 4 копии в `Runs/Точка Банк_phase4_calib`, `_phase5_calib`,
-`_phase5_stage6`, `_phase5_stage6_apply` — md5-идентичны исходному; для
-OZON и МТС Банк stage_5 не генерировался (calib папки заканчиваются на
-stage_3 + stage_8a_cache).
+`_phase5_stage6`, `_phase5_stage6_apply` — md5-идентичны исходному.
+Тип артефакта: чистая таблица фактов и цифр.
 
-Distribution нарушений по T41 классам:
+**Partial N=2 — МТС Банк (Stage 5 attempt в этой же сессии).**
+`Runs/МТС Банк_phase4_calib/_processing/stage_5_facts_repaired_draft.md`,
+68KB. Stage 5 запущен через `orchestrator.py "МТС Банк" --from-stage 5
+--workdir "..." --skip-research --timeout 2400` и завершился со статусом
+"Stage 5 failed" из-за **11 footnotes без page/slide/line locator** —
+контрактное нарушение цитатного формата, но _content-wise_ артефакт
+полный (95 footnotes, таблицы, секции по Play-to-Win). Repaired draft
+сохранён для diagnostics и пригоден для калибровки T41. Initial draft
+(452 bytes) — degenerate LLM output ("ожидаю разрешения на запись");
+repair pass дал реальный контент. Это **partial** калибровка: контент
+есть, citation contract нарушен — для T41 (не CITATION) это не помеха.
+
+**OZON — НЕ часть калибровочной выборки.** Три попытки orchestrator
+Stage 5 для OZON в этой сессии: (1) timeout 1200s на финальном compile;
+(2) compile прошёл за 2400s, но LLM degenerated (Pre-flight self-audit
+без контента — попадание в conversational-agent режим из-за
+существующего `Analytics/Facts and Figures.md` от Phase 4 calib в той
+же папке); (3) после rename existing файла → `.bak` запуск был
+остановлен пользователем. Корневая причина degenerate output — это
+**infrastructure finding** (LLM compile reads existing Analytics file
+and edits instead of regenerating), не Phase 4.6 calibration data.
+
+**Notable side-finding (orchestrator/Stage 5, not M1 territory):** жанр
+Stage 5 output **различается между компаниями**. Точка Банк → таблица
+фактов (Facts & Figures); МТС Банк → полный Playing-to-Win документ с
+секциями Winning Aspiration / Where to Play / How to Win / Capabilities
+/ Management / Risks. Likely причина — наличие `Strategy (Hypothesis)
+МТС Банк.md` в Materials/, которое LLM подхватил как template. Это
+отдельный issue для Stage 5 contract definition, не Phase 4.6.
+
+##### Distribution нарушений по T41 классам — Точка Банк (N=1)
 
 | Класс | Found | Notes |
 |---|---|---|
@@ -1327,12 +1508,39 @@ Distribution нарушений по T41 классам:
 | Inferred без маркера | 0 | где приближение — везде "~" или "оценочная" |
 | Footnote numbering gap (bonus) | 1 | `[^12]` пропущен между `[^11]` и `[^13]` — закрыто T47 |
 
-**Go/no-go status:** не достигнут T42 порог "≥2-3 нарушения одного типа
-на артефакт" ни для одного T41 класса. Единственный METHODOLOGY candidate
-не воспроизводится без +N runs. Phase 4.6 остаётся **gated** до
-завершения 2 дополнительных prod Stage 5 calibration runs (OZON и
-МТС Банк через `orchestrator.py --from-stage 5`). После N=3 — повторная
-калибровочная пробежка и финальное go/no-go.
+##### Distribution нарушений по T41 классам — МТС Банк (partial N=2)
+
+| Класс | Found | Notes |
+|---|---|---|
+| NUMERIC unit-mix (млрд vs млн в одной таблице) | 1 candidate | footnote `[^53]` body говорит "капитал **112 435 млрд** руб. (+47%)", основной текст артефакта — "Капитал МСФО — **112,4 млрд** руб." Likely unit/scale typo; exact source unit needs manual verification. Detectable regex'ом sanity-check на absurd magnitudes (значение в «млрд» > 1000) |
+| METHODOLOGY (разные базы без маркировки) | 0 | все ROE/NIM/CIR/ЧП с явными периодами; квартальные vs годовые явно подписаны |
+| CITATION (broken target) | 11 (page locator) | footnotes `[^38]`, `[^55]`, `[^57]`, `[^62]`, `[^63]`, `[^65]`, `[^81]`, `[^91]`, `[^93]`, `[^96]` без page/slide/line; `[^96]` placeholder. Уже покрыто Stage 8b |
+| Period mismatch без маркера | 0 | все периоды явно подписаны |
+| Currency mismatch | 0 | везде ₽; USD упомянут только в макроконтексте |
+| Inferred без маркера | 0 | дисклеймер на старте + явные маркировки "не верифицирован" / "оценка" |
+| Footnote numbering gap | 0 (visual scan) | в Sources секции `[^1]..[^96]` без видимых gaps; точный regex-чек не запускался |
+
+##### Cross-stage T41 summary
+
+| Company | T41 class found | Class repeat with other artifact? |
+|---|---|---|
+| Точка Банк (N=1) | METHODOLOGY (3,004 vs 8,53 млрд ₽ МСФО 2023) | no |
+| МТС Банк (partial N=2) | NUMERIC unit-mix (112 435 vs 112,4 в footnote ^53) | no |
+
+**Каждый артефакт = один candidate, но РАЗНОГО класса.** Это первичный
+сигнал, что доминирующих recurring T41 классов на данной выборке нет.
+
+**Go/no-go status (T48-aligned):** на калибровочной выборке не выявлено
+ни одного T41 класса с **recurring pattern across artifacts** —
+условие, необходимое для добавления нового deterministic guard под T48
+принципами (recurring + deterministic + low FP + blocks trust).
+Историческое условие T42 «≥2-3 нарушения одного типа на артефакт» тоже
+не выполнено — каждый артефакт дал один candidate, не два-три. **Phase
+4.6 переведена в paused/deferred** (см. T48 секцию «Robust completion
+mode»). Заметка: если в будущем планируется ещё одна prod-калибровка
+Stage 5, требуется отдельный fix для OZON-style degenerate output
+(rename/clear existing `Analytics/Facts and Figures.md` до запуска);
+без этого новые runs могут не дать данных.
 
 - **T47. Footnote numbering gap detection (deterministic).** Найдено в
   N=1 артефакте как side-finding. Реализовано как **opt-in** параметр
@@ -1340,9 +1548,9 @@ Distribution нарушений по T41 классам:
   (`core_support.py`), включён только в Stage 8b pre/post regression
   flow (`stages_patch.py`, T44-совместимо: gap в `pre` cancels gap в
   `post`, не блокирует apply-mode на pre-existing gaps). НЕ включён в
-  Stage 5 finishing block: на N=1 нет калибровки на false-positive rate
-  (gap может быть legit если промежуточный footnote удалён при
-  редактировании). 4 unit-теста в `test_coverage_expansion.py`:
+  Stage 5 finishing block: на N=1 + partial N=2 нет калибровки на
+  false-positive rate (gap может быть legit если промежуточный footnote
+  удалён при редактировании). 4 unit-теста в `test_coverage_expansion.py`:
   opt-in default off, gap detect, contiguous no-gap, multi-gap, single-ref.
 
 ### Phase 6 — Stage 8c — без изменений после Phase 4
