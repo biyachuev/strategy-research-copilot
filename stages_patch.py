@@ -650,10 +650,10 @@ def _post_patch_verify(
     # Stage 3 data quality. Rolling back on pre-existing issues makes
     # apply-mode effectively unusable on prod artifacts.
     _, pre_citation_issues = validate_citation_artifact(
-        original_text, require_footnotes=False
+        original_text, require_footnotes=False, check_sequential_numbering=True
     )
     _, post_citation_issues = validate_citation_artifact(
-        patched_text, require_footnotes=False
+        patched_text, require_footnotes=False, check_sequential_numbering=True
     )
     new_citation_issues = sorted(
         set(post_citation_issues) - set(pre_citation_issues)

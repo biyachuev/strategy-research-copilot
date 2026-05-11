@@ -682,6 +682,77 @@ def test_validate_citation_artifact_missing_location_only():
     assert not any("missing an evidence marker" in i for i in issues)
 
 
+# ── Phase 4.6 / T47 — footnote numbering gap detection ──
+
+def test_validate_citation_artifact_numbering_gap_opt_in():
+    """T47: gap detection is opt-in. With check_sequential_numbering=True,
+    a missing [^12] between [^11] and [^13] surfaces as an issue. Mirrors
+    the Точка Банк prod Stage 5 calibration artifact (N=1, May 2026)."""
+    text = (
+        "A[^11] B[^13] C[^14]\n\n"
+        "[^11]: `a.md`, page 1\n"
+        "[^13]: `b.md`, page 2\n"
+        "[^14]: `c.md`, page 3\n"
+    )
+    # Default: no gap check, only orphan/format checks run.
+    ok_default, issues_default = core_mod.validate_citation_artifact(text)
+    assert not any("numbering gap" in i for i in issues_default), (
+        f"gap check must be opt-in; default run flagged: {issues_default}"
+    )
+    # Opt-in: gap is reported.
+    _, issues_gap = core_mod.validate_citation_artifact(
+        text, check_sequential_numbering=True
+    )
+    assert any("numbering gap" in i and "12" in i for i in issues_gap), (
+        f"expected 'numbering gap: missing [12]' in issues, got: {issues_gap}"
+    )
+
+
+def test_validate_citation_artifact_numbering_no_gap():
+    """T47: sequential numbering [^1][^2][^3] produces no gap issue even
+    with check_sequential_numbering=True."""
+    text = (
+        "A[^1] B[^2] C[^3]\n\n"
+        "[^1]: `a.md`, page 1\n"
+        "[^2]: `b.md`, page 2\n"
+        "[^3]: `c.md`, page 3\n"
+    )
+    _, issues = core_mod.validate_citation_artifact(
+        text, check_sequential_numbering=True
+    )
+    assert not any("numbering gap" in i for i in issues), (
+        f"unexpected gap on contiguous refs: {issues}"
+    )
+
+
+def test_validate_citation_artifact_numbering_multiple_gaps():
+    """T47: multiple gaps in one artifact are all listed."""
+    text = (
+        "A[^1] B[^3] C[^5] D[^6]\n\n"
+        "[^1]: `a.md`, page 1\n"
+        "[^3]: `b.md`, page 2\n"
+        "[^5]: `c.md`, page 3\n"
+        "[^6]: `d.md`, page 4\n"
+    )
+    _, issues = core_mod.validate_citation_artifact(
+        text, check_sequential_numbering=True
+    )
+    gap_issues = [i for i in issues if "numbering gap" in i]
+    assert len(gap_issues) == 1, f"expected one gap line, got {gap_issues}"
+    assert "2" in gap_issues[0] and "4" in gap_issues[0], (
+        f"expected missing [2, 4] in gap report, got: {gap_issues[0]}"
+    )
+
+
+def test_validate_citation_artifact_numbering_single_ref_no_gap():
+    """T47: a single footnote ref can't form a gap; expected = {N} = refs."""
+    text = "Solo[^7]\n\n[^7]: `a.md`, page 1\n"
+    _, issues = core_mod.validate_citation_artifact(
+        text, check_sequential_numbering=True
+    )
+    assert not any("numbering gap" in i for i in issues)
+
+
 def test_convert_pdf_pages_retries_on_failure(tmp_path, monkeypatch, silent_logger):
     """convert_pdf_pages should retry up to PDF_CONVERSION_MAX_RETRIES times."""
     pdf_path = tmp_path / "test.pdf"

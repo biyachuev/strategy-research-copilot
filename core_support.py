@@ -389,8 +389,17 @@ def validate_citation_artifact(
     require_location: bool = True,
     require_footnotes: bool = True,
     allowed_filenames: set[str] | None = None,
+    check_sequential_numbering: bool = False,
 ) -> tuple[bool, list[str]]:
-    """Validate structural citation requirements for generated markdown artifacts."""
+    """Validate structural citation requirements for generated markdown artifacts.
+
+    ``check_sequential_numbering`` is opt-in (T47, Phase 4.6 microfix): when
+    enabled, flags gaps inside the [min..max] range of footnote refs. Off by
+    default because gaps may be legit (intermediate footnote deleted during
+    editing) and Stage 5 generation shouldn't trigger a retry on this alone.
+    Stage 8b pre/post check uses it diff-style — gap in `pre` cancels gap in
+    `post`, so it never blocks apply-mode on pre-existing gaps.
+    """
     issues: list[str] = []
     allowed_filenames_normalized = None
     if allowed_filenames is not None:
@@ -416,6 +425,12 @@ def validate_citation_artifact(
     orphan_refs = [n for n in fn_refs if n not in fn_defs]
     if orphan_refs:
         issues.append(f"orphan footnote references: {orphan_refs}")
+
+    if check_sequential_numbering and fn_refs:
+        expected = set(range(min(fn_refs), max(fn_refs) + 1))
+        missing_nums = sorted(expected - set(fn_refs))
+        if missing_nums:
+            issues.append(f"footnote numbering gap: missing {missing_nums}")
 
     for number in fn_refs:
         definition = fn_defs.get(number, "")
