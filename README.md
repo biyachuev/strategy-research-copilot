@@ -34,7 +34,7 @@ strategy_research_copilot/
 ├── tests/
 └── Runs/                        # All pipeline outputs
     └── {Company}/
-        ├── _processing/         # Resume state, logs
+        ├── _processing/         # Resume state, logs, diagnostics
         ├── sources.json         # URL→file manifest with tiers
         ├── Materials/
         │   ├── IR Research/     # IR materials (PDFs + converted MDs)
@@ -46,12 +46,23 @@ strategy_research_copilot/
         │   ├── Facts and Figures.md
         │   ├── Strategy Confidence {Company}.md
         │   └── Strategy Confidence {Company}.json
-        └── Strategy {Company}.md
+        ├── Org Structure (Hypothesis) {Company}.md            # Stage 3 artifact
+        ├── Org Structure (Hypothesis) {Company} Sanity-check Report.md
+        ├── Org Structure (Hypothesis) {Company} Patch Diff.md
+        ├── Strategy (Hypothesis) {Company}.md                 # Final Play-to-Win artifact
+        ├── Strategy (Hypothesis) {Company} Sanity-check Report.md
+        └── Strategy (Hypothesis) {Company} Patch Diff.md
 ```
+
+The final strategy artifact is **`Strategy (Hypothesis) {Company}.md`** — files
+named `Strategy {Company}.md` (without the `(Hypothesis)` prefix) are
+non-canonical and not produced by the pipeline. See
+[docs/PIPELINE_OUTPUTS.md](docs/PIPELINE_OUTPUTS.md) for the full output contract.
 
 Detailed stage-level specification: [docs/BUSINESS_LOGIC.md](docs/BUSINESS_LOGIC.md)
 Stage interface contracts: [docs/STAGE_CONTRACTS.md](docs/STAGE_CONTRACTS.md)
 Research substage design: [docs/research_substage_design.md](docs/research_substage_design.md)
+Operator output contract (T48 robust-completion): [docs/PIPELINE_OUTPUTS.md](docs/PIPELINE_OUTPUTS.md)
 
 ---
 

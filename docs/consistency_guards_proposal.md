@@ -12,8 +12,11 @@
 | Phase 5 PR-2 (`m1_json_patch`) | **deferred per T48** — wait-for-observed-T20-safe-case; on 3 Phase 4 calib runs + Phase 4.6 N=1 + partial N=2 this case has not appeared | [T20 policy](#phase-5--stage-8b-auto-patch--переработанный-план) |
 | Phase 6 | open | [Phase 6 — Stage 8c — без изменений после Phase 4](#phase-6--stage-8c--без-изменений-после-phase-4) |
 | T48 e2e acceptance — N=1 (X5 Group) | **PASS (2026-05-11)** — pipeline reached final Playing-to-Win artifact; guards surfaced 5 medium findings, 0 blocks; see T49 | [T49 — X5 N=1 outcome](#t49--x5-n1-outcome-2026-05-11-and-follow-ups) |
-| F1 — Stage 7 freshness check excludes downstream artifacts | **done (2026-05-11)** — Sanity-check Report / Patch Diff / strategy file itself filtered out of source-material scan; 3 regression tests; verified on X5 workdir (warning suppressed); pytest 312 passed | [T49 — X5 N=1 outcome](#t49--x5-n1-outcome-2026-05-11-and-follow-ups) |
-| **Next priority** | second clean e2e run на другой компании (N=2). После N=2/N=3 — решение по UNKNOWN_SPECIFICITY_001 promotion. D1 deferred. | [T49 — X5 N=1 outcome](#t49--x5-n1-outcome-2026-05-11-and-follow-ups) |
+| F1 — Stage 7 freshness check excludes downstream artifacts | **done (commit `1123ed8`, 2026-05-11)** — Sanity-check Report / Patch Diff / strategy file itself filtered out of source-material scan; 3 regression tests; verified on X5 workdir; pytest 312 passed | [T49 — X5 N=1 outcome](#t49--x5-n1-outcome-2026-05-11-and-follow-ups) |
+| T48 e2e acceptance — N=2 (UserGate) | **PASS (2026-05-12)** — pipeline reached final Playing-to-Win artifact; 1 medium finding (ENTITY_001), 0 high, 0 blocks; F1 re-confirmed (no spurious freshness warnings) | [T50 — UserGate N=2 outcome](#t50--usergate-n2-outcome-2026-05-12-and-follow-ups) |
+| **Calibration loop status** | **closed for current roadmap.** N=3 optional, not required. UNKNOWN_SPECIFICITY_001 promotion deferred indefinitely (not replicated on N=2). | [T50 — UserGate N=2 outcome](#t50--usergate-n2-outcome-2026-05-12-and-follow-ups) |
+| F2 — Output contract / artifact hygiene docs | **done (2026-05-12)** — `docs/PIPELINE_OUTPUTS.md` defines canonical/intermediate/review/diagnostic/non-canonical outputs + robust-completion operator workflow; README naming bug fixed (`Strategy {Company}.md` → `Strategy (Hypothesis) {Company}.md`); no code changes | [T50 — UserGate N=2 outcome](#t50--usergate-n2-outcome-2026-05-12-and-follow-ups) |
+| **Next priority** | finish/cleanup mode: operator-facing docs done (F2). Optional code enforcement (warnings for non-canonical outputs, cleanup commands) — deferred backlog. | [T50 — UserGate N=2 outcome](#t50--usergate-n2-outcome-2026-05-12-and-follow-ups) |
 
 **Дата:** 2026-05-11 (rev. 5.5 — **roadmap reset to Robust completion mode (T48)**: pivot from "expand deterministic validator surface" to "stabilize end-to-end completion with current guards". New deterministic guards only when **recurring + deterministic + low FP + blocks real user trust**; otherwise findings stay report/annotation-only. Phase 4.6 → paused/deferred (Phase 4.6 calibration итог: N=1 Точка Банк + partial N=2 МТС Банк дали по одному T41 candidate _разных классов_ — METHODOLOGY и NUMERIC unit-mix; recurring pattern не выявлен; OZON degenerated, исключён из выборки); Phase 5 PR-2 `m1_json_patch` → deferred until first observed T20-safe case; Stage 8b stays annotation-only by default; next priority = e2e pipeline completion. См. секцию «Robust completion mode / roadmap reset». Rev. 5.4 — Phase 4.6 calibration N=1 (Точка Банк): T41 distribution не достиг T42 порога, METHODOLOGY candidate подтверждён, requested +2 prod Stage 5 runs; side-finding (footnote numbering gap) закрыт T47 как opt-in регекс в `validate_citation_artifact`, активен только в Stage 8b pre/post. Rev. 5.3 — calibration notes после 3 prod-прогонов Phase 4.1.5 (OZON / МТС Банк / Точка Банк): M1 exact-only зафиксирован как design choice, Phase 4.5 откладывается с переформулировкой scope, Phase 4.6 gated by Stage 5 calib runs, Phase 5 — annotation/markdown-note-first. См. секцию «Phase 4 prod calibration findings (rev. 5.3)».)
 **Контекст:** анализ артефакта `Runs/Точка Банк/Org Structure (Hypothesis) Точка Банк.md` выявил 8 классов внутренних нестыковок (двоение юр. лиц, сумма долей >100%, double-counting кругов, приписывание акционеру полномочий регулятора и пр.). Cессия Codex параллельно обнаружила тот же класс ошибки в Stage 6 (falsifier про отзыв лицензии «Т-Технологиями»). Текущий пайплайн содержит preflight self-check внутри `prompts/stage_6_strategy_generation.md` (это не отдельный LLM-критик, а silent-аудит внутри того же generation call — фактически реализация M3 в одной стадии), но ни структурного промежуточного представления, ни независимого ревью нет.
@@ -247,10 +250,115 @@ m1 findings в проде.
 
 ### Priority order (per user, post-T49)
 
-1. ~~**F1** — freshness false-warning fix~~ **done (2026-05-11)**.
+1. ~~**F1** — freshness false-warning fix~~ **done (commit `1123ed8`, 2026-05-11)**.
 2. **D1** — записан как deferred backlog; не реализовывать без триггера.
-3. **N=2 clean e2e run** на другой компании (расширение calibration). **← next**
-4. После N=2/N=3 — решение по UNKNOWN_SPECIFICITY_001 → HIGH promotion.
+3. ~~**N=2 clean e2e run** на другой компании~~ **done (UserGate, 2026-05-12, see T50)**.
+4. ~~После N=2/N=3 — решение по UNKNOWN_SPECIFICITY_001 → HIGH promotion~~ **decided: deferred indefinitely (см. T50)**.
+
+---
+
+## T50 — UserGate N=2 outcome (2026-05-12) and follow-ups
+
+**Verdict: T48 PASS (N=2 confirmed).** Второй clean end-to-end run на
+UserGate (российский NGFW-вендор, network security — cross-domain
+относительно X5/retail) дошёл до финального Playing-to-Win артефакта
+(`Strategy (Hypothesis) UserGate.md`, 411 строк, 39 KB). Stage
+3 → 5 → 6 → 7 → 8 завершились. **F1 re-confirmed:** 0 spurious freshness
+warnings в processing.log.
+
+Запуск: `--from-stage 3 --skip-research` (Materials/ переиспользованы из
+April pre-T48 run; downstream stages пересобраны под current guards).
+Pre-T48 артефакты сохранены в `Runs/UserGate/.archive_pre_t48/`.
+
+### N=2 findings inventory
+
+| # | Stage | Rule | Severity | Source | Subject |
+|---|---|---|---|---|---|
+| 1 | 6 | `ENTITY_001` | medium | llm | Disambiguation inconsistency: «Чистая маржа ~55%» / выручка / рост без указания юрлица (ООО «Юзергейт» vs группа с «Катунь Электроника»), при том что в **той же таблице** есть явная оговорка про штат «600+ относится ко всей группе... разные юрлица» — внутренний double standard в одном metrics block'е |
+
+**Stage 3 (Org Structure):** 0 findings от M1 validator, 0 от Stage 8a
+cleanroom (UserGate имеет cleaner shareholder data, чем X5).
+**Stage 6 Stage 8a M5-light regex:** 0 issues (как и у X5 N=1).
+**Stage 8b:** 1 routable patch (`llm_suggested_patch` route, review-only).
+
+### Cross-run comparison (N=1 X5 + N=2 UserGate)
+
+| Класс | X5 (N=1) | UserGate (N=2) | Recurring? |
+|---|---|---|---|
+| `NUMERIC_001` range-as-anchor (Stage 6 LLM) | 2 | 0 | **inconclusive** |
+| `UNKNOWN_SPECIFICITY_001` (Stage 6 LLM) | 2 | 0 | **не replicated на N=2 — promotion deferred indefinitely** |
+| `ENTITY_001` entity disambiguation (Stage 6 LLM) | 0 | 1 | **новый класс на N=2 — watch-list, не recurring** |
+| `NUMERIC_001` sum check (Stage 3 M1) | 1 (disclaimer non-blocking) | 0 | corpus-зависимый |
+| Citation-repair retry (Stage 5/6 infra) | 1× (Stage 5) | 2× (Stage 5 + Stage 6) | infrastructure self-heal — НЕ guard rule; operational reliability signal |
+
+### Decisions (per user, 2026-05-12)
+
+- **`UNKNOWN_SPECIFICITY_001` stays MEDIUM.** Promotion to HIGH **deferred
+  indefinitely / until future evidence**. На N=2 не replicated; criterion
+  не усложняем (отказ от «N≥2 с independent Unknown blocks» — over-engineering
+  до данных).
+- **`ENTITY_001` UserGate case → watch-list.** Single observation, no
+  maintenance action. Правило в rule-pack уже существует с Phase 1; никаких
+  изменений не нужно.
+- **Citation-repair retry — operational reliability signal, не guard
+  expansion trigger.** На обоих корпусах Stage 5/6 initial draft требовал
+  retry. Self-heal работает; under T48 в rule-pack maintenance не входит.
+- **Mystery `Strategy {company}.md` (без «(Hypothesis)» prefix) → backlog
+  low-priority investigation.** Источник найден: README:49 документировал
+  это имя как canonical (doc bug). Fix README в составе F2; mystery file
+  как side observation — investigation backlog.
+- **N=3 optional; not required for current roadmap decision.**
+  Calibration loop closed.
+
+### F2 — Output contract / artifact hygiene docs (done, 2026-05-12)
+
+**Status:** **done.** [docs/PIPELINE_OUTPUTS.md](PIPELINE_OUTPUTS.md) —
+новый operator-facing reference. Структура:
+
+1. **Canonical final outputs** — только `Strategy (Hypothesis) {company}.md` +
+   `Analytics/Strategy Confidence {company}.{md,json}`.
+2. **Stage-specific canonical intermediates** — `Org Structure (Hypothesis)`,
+   `Facts and Figures.md`, `sources.json`.
+3. **Review / guard outputs** — `* Sanity-check Report.md`, `* Patch Diff.md`
+   (review-aid; не блокируют, не правят canonical без `--apply-patches`).
+4. **Intermediate / diagnostic** — всё в `_processing/`:
+   `processing.log`, `run_args.json`, `run_manifest.json`,
+   `completed_stages.json`, `stage_N_*.json`, `*_initial_draft.md`,
+   `stage_3_failed_attempts/`, `stage_8a_cache/`.
+5. **Source materials** — `Materials/IR Research/`, `Materials/Articles/` —
+   вход, не выход.
+6. **Non-canonical / suspicious** — любой `Strategy {company}.md` без
+   «(Hypothesis)» prefix; любой root-level `.md` не из списков выше.
+
+Plus operator workflow для robust-completion (когда использовать
+`--strict-consistency`, `--apply-patches`, `--from-stage`, `--skip-research`)
++ artifact hygiene rules.
+
+**Side fix:** README.md naming bug — Project Layout документировал
+`Strategy {Company}.md` как canonical output (без «(Hypothesis)»); код
+пишет `Strategy (Hypothesis) {Company}.md`. README обновлён; добавлены
+references на новый PIPELINE_OUTPUTS.md и канонические review-артефакты.
+
+**Что НЕ сделано (intentional per user step 5):**
+- Warning при non-canonical `Strategy {company}.md` в коде.
+- Cleanup-command (`--cleanup-non-canonical`).
+- Auto-move strayed diagnostics.
+- Output-manifest JSON со списком canonical outputs per-run.
+
+Все четыре — потенциальные follow-ups, **doc-only contract пока**.
+
+### Backlog (post-T50)
+
+- **D1** — m1_validator findings → structural locator for Stage 8b patcher.
+  Deferred maintenance (см. T49 секцию).
+- **Mystery `Strategy UserGate.md` investigation** — low priority.
+  Possible explanations: legacy file pre-(Hypothesis)-rename, user copy
+  following old README, manual rename. Pipeline такой файл не создаёт
+  (verified: `grep f"Strategy ` shows only `Strategy (Hypothesis) {company}.md`
+  и `Strategy Confidence {company}.md`). Не блокирует; разбор в отдельной
+  сессии при желании.
+- **F2-followups (deferred):** runtime enforcement правил output contract'а
+  (см. F2 «Что НЕ сделано»).
 
 ---
 
