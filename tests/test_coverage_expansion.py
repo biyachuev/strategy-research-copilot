@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import core_mod, pdf_mod, stage_mod
+from conftest import core_mod, pdf_mod, src2, stage_mod
 
 
 def _valid_stage4_profile(name: str) -> str:
@@ -338,6 +338,82 @@ def test_stage_4_parallel_profiles(
     assert len(result) == 5
     result_names = sorted(p.stem for p in result)
     assert result_names == ["Alice", "Bob", "Carol", "Dave", "Eve"]
+
+
+def test_orchestrator_continues_when_optional_stage_4_fails(
+    tmp_path, monkeypatch, make_args, capsys
+):
+    """Stage 4 is opt-in via --enable-stage-4. Its failure must not abort the
+    pipeline — Stage 5/6 still produce the final Strategy artifact (T48
+    robust-completion mode). Resume state must NOT mark Stage 4 complete.
+    """
+    args = make_args(tmp_path)
+    args.enable_stage_4 = True
+    args.from_stage = 4
+    args.skip_research = True
+    args.skip_search = True
+    args.debug = False
+    args.research_only = False
+    args.auto_delete_profiles = False
+    args.clean = False
+
+    # Pre-mark stages 1-3 as completed so the loop fast-forwards to Stage 4.
+    (args.processing_dir / "completed_stages.json").write_text(
+        '{"1": true, "2": true, "3": true}', encoding="utf-8"
+    )
+
+    calls = {"s4": 0, "s5": 0, "s6": 0, "s7": 0, "save_completed": []}
+
+    def _fake_stage_4(*a, **k):
+        calls["s4"] += 1
+        return None  # the failure under test
+
+    def _fake_stage_5(args_, logger, prompts_dir):
+        calls["s5"] += 1
+        return tmp_path / "Facts and Figures.md"
+
+    def _fake_stage_6(args_, logger, prompts_dir):
+        calls["s6"] += 1
+        return tmp_path / "Strategy.md"
+
+    def _fake_stage_7(args_, logger):
+        calls["s7"] += 1
+        return tmp_path / "Confidence.md"
+
+    def _fake_save_completed(stage, processing_dir):
+        calls["save_completed"].append(stage)
+
+    monkeypatch.setattr(src2, "parse_args", lambda: args)
+    monkeypatch.setattr(src2, "convert_documents", lambda *a, **k: None)
+    monkeypatch.setattr(src2, "write_run_args", lambda *a, **k: None)
+    monkeypatch.setattr(src2, "update_run_manifest", lambda *a, **k: None)
+    monkeypatch.setattr(src2, "save_completed_stage", _fake_save_completed)
+    monkeypatch.setattr(src2, "stage_4_people_profiles", _fake_stage_4)
+    monkeypatch.setattr(src2, "stage_5_facts_and_figures", _fake_stage_5)
+    monkeypatch.setattr(src2, "stage_6_generate_strategy", _fake_stage_6)
+    monkeypatch.setattr(src2, "stage_7_confidence", _fake_stage_7)
+    monkeypatch.setattr(src2, "_run_stage_8a_review", lambda **kw: None)
+
+    # main() builds its own logger with propagate=False and a stdout handler,
+    # so capture stdout to verify the warning surfaces to the operator.
+    src2.main()  # must NOT raise SystemExit
+    stdout = capsys.readouterr().out
+
+    assert calls["s4"] == 1, "Stage 4 must be attempted (--enable-stage-4 + from_stage=4)"
+    assert calls["s5"] == 1, "Stage 5 must run even when Stage 4 returns None"
+    assert calls["s6"] == 1, "Stage 6 must run even when Stage 4 returns None"
+    assert calls["s7"] == 1, "Stage 7 must run even when Stage 4 returns None"
+    assert 4 not in calls["save_completed"], (
+        "Stage 4 must NOT be marked completed on failure; subsequent runs should "
+        "be free to retry profile generation."
+    )
+    assert "WARNING: Stage 4 failed" in stdout, (
+        "Operator must see a WARNING (not an error/abort) when Stage 4 fails. "
+        f"stdout was:\n{stdout}"
+    )
+    assert "ERROR: Stage 4 failed" not in stdout, (
+        "Stage 4 failure must not be logged as ERROR (no abort under T48)."
+    )
 
 
 def test_stage5_facts_and_figures_converts_src_tags_and_saves_output(

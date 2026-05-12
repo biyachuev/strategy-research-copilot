@@ -632,8 +632,14 @@ def main() -> None:
             save_completed_stage(4, args.processing_dir)
             update_run_manifest(4, args, args.processing_dir)
         else:
-            logger.error("Stage 4 failed")
-            sys.exit(1)
+            # Stage 4 is opt-in via --enable-stage-4 and produces nice-to-have
+            # executive profiles, not core strategy artifacts. Its failure must
+            # not abort the pipeline; Stage 5/6 still produce the final Strategy.
+            # Do not mark Stage 4 complete so a subsequent run can retry profiles.
+            logger.warning(
+                "Stage 4 failed — profiles not generated; continuing to Stage 5 "
+                "(Stage 4 is optional). Re-run with --enable-stage-4 to retry profiles."
+            )
     else:
         logger.info("Stage 4 skipped")
 
