@@ -340,6 +340,200 @@ def test_stage_4_parallel_profiles(
     assert result_names == ["Alice", "Bob", "Carol", "Dave", "Eve"]
 
 
+# ── F3: strip_llm_conversational_wrappers (Stage 5/6 output hygiene) ──────────
+
+
+def test_strip_wrappers_ru_leading_preamble_with_permission_request():
+    raw = (
+        "Читаю все исходные файлы параллельно, чтобы собрать фактическую базу. "
+        "Читаю все ключевые файлы параллельно. Все ключевые файлы прочитаны. "
+        "Генерирую полный стратегический документ. Напишу файл напрямую. "
+        "Для записи файла требуется ваше разрешение. Вот полный стратегический "
+        "документ — пожалуйста, одобрите запись или я выведу его в чат:\n"
+        "\n---\n\n"
+        "# Стратегия Точка Банк: реконструкция\n\n"
+        "## 1. Winning Aspiration\n\n"
+        "Точка строит цифровую экосистему МСБ.[^1]\n"
+    )
+    cleaned = core_mod.strip_llm_conversational_wrappers(raw)
+    assert cleaned.startswith("# Стратегия Точка Банк: реконструкция"), cleaned[:80]
+    assert "Читаю все исходные файлы" not in cleaned
+    assert "Для записи файла требуется" not in cleaned
+
+
+def test_strip_wrappers_en_leading_preamble_with_here_is_the_document():
+    raw = (
+        "I'll read all the source files in parallel to find the evidence "
+        "needed for the footnotes. Now I'll read all the article source "
+        "files to verify line numbers and content for the footnotes. "
+        "I've now read all 13 source files. Let me verify the exact line "
+        "counts before composing the corrected document.\n\n"
+        "Here is the full document below:\n\n"
+        "---\n\n"
+        "# Strategy of UserGate — Playing to Win\n\n"
+        "## 1. Winning Aspiration\n\n"
+        "Some content.[^1]\n"
+    )
+    cleaned = core_mod.strip_llm_conversational_wrappers(raw)
+    assert cleaned.startswith("# Strategy of UserGate — Playing to Win"), cleaned[:80]
+    assert "I'll read all the source files" not in cleaned
+    assert "Here is the full document" not in cleaned
+
+
+def test_strip_wrappers_outer_markdown_code_fence():
+    raw = (
+        "I'll read all 23 source files in parallel.\n\n"
+        "```markdown\n"
+        "Синтезирую все извлечённые данные в финальный документ.\n\n"
+        "# Facts and Figures: X5 Group\n\n"
+        "## 1. Общие финансовые показатели\n\n"
+        "- Выручка: 3,912 млрд руб.[^1]\n"
+        "```\n"
+    )
+    cleaned = core_mod.strip_llm_conversational_wrappers(raw)
+    assert cleaned.startswith("# Facts and Figures: X5 Group"), cleaned[:80]
+    assert "```markdown" not in cleaned
+    # No stranded closing fence either.
+    assert "```" not in cleaned.rstrip()
+    assert "Синтезирую все извлечённые данные" not in cleaned
+    assert "I'll read all 23 source files" not in cleaned
+
+
+def test_strip_wrappers_clean_document_unchanged():
+    raw = (
+        "# Strategy of TestCo\n\n"
+        "## 1. Winning Aspiration\n\n"
+        "TestCo aims to dominate the market.[^1]\n\n"
+        "## 2. Where to Play\n\n"
+        "Focus on B2B SaaS.[^2]\n\n"
+        "[^1]: `src1.md`, p. 1\n"
+        "[^2]: `src2.md`, p. 5\n"
+    )
+    cleaned = core_mod.strip_llm_conversational_wrappers(raw)
+    # Compare modulo trailing-newline normalization.
+    assert cleaned.rstrip() == raw.rstrip(), (
+        "Clean documents must pass through unchanged"
+    )
+
+
+def test_strip_wrappers_trailing_permission_note_removed():
+    raw = (
+        "# Стратегия Точка Банк\n\n"
+        "## 1. Winning Aspiration\n\n"
+        "Контент стратегии.[^1]\n\n"
+        "[^1]: `src.md`, стр. 1\n\n"
+        "---\n\n"
+        "_Документ сгенерирован на основе 20 публичных источников. "
+        "Аналитическая гипотеза, не подтверждённая компанией._\n\n"
+        "---\n\n"
+        "Документ готов. Одобрите запись файла в "
+        "`Runs/Точка Банк/Strategy (Hypothesis) Точка Банк.md`, и он будет "
+        "сохранён. Структура: 5 основных разделов Play to Win.\n"
+    )
+    cleaned = core_mod.strip_llm_conversational_wrappers(raw)
+    # Conversational paragraph removed.
+    assert "Одобрите запись файла" not in cleaned
+    assert "Документ готов" not in cleaned
+    # Italic legitimate closing note preserved.
+    assert "_Документ сгенерирован на основе 20 публичных источников" in cleaned
+    # Footnote definition preserved.
+    assert "[^1]: `src.md`, стр. 1" in cleaned
+
+
+def test_strip_wrappers_preserves_legitimate_business_use_of_keywords():
+    """Words like 'разрешение' or 'одобрение' can appear in business content
+    (regulatory approval, license permission). The strict 'одобрите запись'
+    phrase is what signals self-referential file-write narration; standalone
+    keywords must not trigger trailing-strip.
+    """
+    raw = (
+        "# Strategy\n\n"
+        "## Regulatory context\n\n"
+        "Компания должна получить разрешение регулятора на новый продукт. "
+        "Сейчас идёт процесс одобрения акционерами.[^1]\n\n"
+        "[^1]: `regulatory.md`, стр. 12\n"
+    )
+    cleaned = core_mod.strip_llm_conversational_wrappers(raw)
+    assert "разрешение регулятора" in cleaned, (
+        "Legitimate use of 'разрешение' must not be stripped"
+    )
+    assert "одобрения акционерами" in cleaned
+
+
+def test_strip_wrappers_outer_fence_plus_trailing_permission_note():
+    """Edge case: outer ```markdown ... ``` fence wraps the body AND there is
+    a trailing conversational note after the closing fence. The trailing pass
+    removes the conversational note and the now-stranded closing fence, but
+    that leaves the opening fence as an orphan at the top. The orphan-opener
+    pass must remove it so the canonical artifact isn't left half-wrapped.
+    """
+    raw = (
+        "```markdown\n"
+        "# Doc\n"
+        "\n"
+        "Body\n"
+        "```\n"
+        "\n"
+        "Документ готов. Одобрите запись файла.\n"
+    )
+    cleaned = core_mod.strip_llm_conversational_wrappers(raw)
+    assert "```" not in cleaned, (
+        f"No fences should remain — orphan opener must be stripped. Got: {cleaned!r}"
+    )
+    assert "Одобрите запись файла" not in cleaned
+    assert cleaned.startswith("# Doc"), cleaned[:50]
+    assert "Body" in cleaned
+
+
+def test_strip_wrappers_preserves_inner_code_block_when_outer_unbalanced():
+    """If the document contains a legitimate inner code block (e.g. ```python),
+    the orphan-opener pass must NOT strip the outer opening fence even when the
+    document looks unbalanced after trailing strip — destroying data is worse
+    than leaving a half-wrapped doc that the operator can clean manually.
+    """
+    raw = (
+        "```markdown\n"
+        "# Doc\n"
+        "\n"
+        "```python\n"
+        "print('hi')\n"
+        "```\n"
+        "\n"
+        "Body\n"
+        "```\n"
+        "\n"
+        "Документ готов. Одобрите запись файла.\n"
+    )
+    cleaned = core_mod.strip_llm_conversational_wrappers(raw)
+    # Conversational note still stripped.
+    assert "Одобрите запись файла" not in cleaned
+    # Inner code block preserved (conservative: opener kept rather than risk
+    # destroying the inner fence pair).
+    assert "```python" in cleaned
+    assert "print('hi')" in cleaned
+
+
+def test_strip_wrappers_stranded_closing_fence_only():
+    raw = (
+        "# Strategy\n\n"
+        "## Content\n\n"
+        "Some content.[^1]\n\n"
+        "[^1]: src, p. 1\n\n"
+        "```\n"
+    )
+    cleaned = core_mod.strip_llm_conversational_wrappers(raw)
+    assert "```" not in cleaned, "Stranded closing fence must be stripped"
+    assert "[^1]: src, p. 1" in cleaned
+
+
+def test_strip_wrappers_empty_and_no_h1_safe():
+    assert core_mod.strip_llm_conversational_wrappers("") == ""
+    # No H1 anywhere → safe-by-default, return as-is.
+    raw = "Just some plain text without any heading.\n"
+    cleaned = core_mod.strip_llm_conversational_wrappers(raw)
+    assert "Just some plain text" in cleaned
+
+
 def test_orchestrator_continues_when_optional_stage_4_fails(
     tmp_path, monkeypatch, make_args, capsys
 ):

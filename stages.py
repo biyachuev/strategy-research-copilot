@@ -64,6 +64,7 @@ from core_support import (
     sanitize_filename,
     save_original_pages,
     is_too_many_redirects_error,
+    strip_llm_conversational_wrappers,
     trafilatura,
     truncate_text_for_prompt,
     unique_output_path,
@@ -3091,6 +3092,7 @@ def stage_5_facts_and_figures(args: Namespace, logger: logging.Logger, prompts_d
         for issue in citation_issues:
             logger.error(f"  - {issue}")
         return None
+    result = strip_llm_conversational_wrappers(result)
     output_path.write_text(result, encoding="utf-8")
     logger.info(f"Facts and figures saved: {output_path.name}")
     return output_path
@@ -3158,6 +3160,7 @@ def stage_6_generate_strategy(args: Namespace, logger: logging.Logger, prompts_d
         for issue in citation_issues:
             logger.error(f"  - {issue}")
         return None
+    result = strip_llm_conversational_wrappers(result)
     disclaimer = HYPOTHESIS_DISCLAIMER["strategy"][args.language]
     result = f"{disclaimer}\n\n{result}"
     output_path.write_text(result, encoding="utf-8")

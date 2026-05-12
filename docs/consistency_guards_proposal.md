@@ -15,8 +15,10 @@
 | F1 — Stage 7 freshness check excludes downstream artifacts | **done (commit `1123ed8`, 2026-05-11)** — Sanity-check Report / Patch Diff / strategy file itself filtered out of source-material scan; 3 regression tests; verified on X5 workdir; pytest 312 passed | [T49 — X5 N=1 outcome](#t49--x5-n1-outcome-2026-05-11-and-follow-ups) |
 | T48 e2e acceptance — N=2 (UserGate) | **PASS (2026-05-12)** — pipeline reached final Playing-to-Win artifact; 1 medium finding (ENTITY_001), 0 high, 0 blocks; F1 re-confirmed (no spurious freshness warnings) | [T50 — UserGate N=2 outcome](#t50--usergate-n2-outcome-2026-05-12-and-follow-ups) |
 | **Calibration loop status** | **closed for current roadmap.** N=3 optional, not required. UNKNOWN_SPECIFICITY_001 promotion deferred indefinitely (not replicated on N=2). | [T50 — UserGate N=2 outcome](#t50--usergate-n2-outcome-2026-05-12-and-follow-ups) |
-| F2 — Output contract / artifact hygiene docs | **done (2026-05-12)** — `docs/PIPELINE_OUTPUTS.md` defines canonical/intermediate/review/diagnostic/non-canonical outputs + robust-completion operator workflow; README naming bug fixed (`Strategy {Company}.md` → `Strategy (Hypothesis) {Company}.md`); no code changes | [T50 — UserGate N=2 outcome](#t50--usergate-n2-outcome-2026-05-12-and-follow-ups) |
-| **Next priority** | finish/cleanup mode: operator-facing docs done (F2). Optional code enforcement (warnings for non-canonical outputs, cleanup commands) — deferred backlog. | [T50 — UserGate N=2 outcome](#t50--usergate-n2-outcome-2026-05-12-and-follow-ups) |
+| F2 — Output contract / artifact hygiene docs | **done (commit `24c5fe1`, 2026-05-12)** — `docs/PIPELINE_OUTPUTS.md` defines canonical/intermediate/review/diagnostic/non-canonical outputs + robust-completion operator workflow; README naming bug fixed; no code changes | [T50 — UserGate N=2 outcome](#t50--usergate-n2-outcome-2026-05-12-and-follow-ups) |
+| T51 — First normal-use production run (Точка Банк); Stage 4 hard-abort surfaced | **fixed via T2 (commit `27d9683`, 2026-05-12)** — optional Stage 4 failure now warns and continues to Stage 5/6 instead of `sys.exit(1)`; unblock run completed cleanly (0 guard findings across all stages). | [T51 — Точка Банк first production run](#t51--first-production-run-точка-банк-and-f3-recurring-defect-2026-05-12) |
+| F3 — Strip LLM conversational wrappers from Stage 5/6 outputs | **done (2026-05-12)** — `strip_llm_conversational_wrappers()` in `core_support.py`, wired into Stage 5 + Stage 6 pre-disclaimer; 8 regression tests; one-off applied to all 6 saved canonical artifacts (X5/UserGate/Точка × Strategy/Facts) with `.pre_f3` backups. | [T51 — Точка Банк first production run](#t51--first-production-run-точка-банк-and-f3-recurring-defect-2026-05-12) |
+| **Next priority** | continue normal use of the pipeline. No active code work. | [T51 — Точка Банк first production run](#t51--first-production-run-точка-банк-and-f3-recurring-defect-2026-05-12) |
 
 **Дата:** 2026-05-11 (rev. 5.5 — **roadmap reset to Robust completion mode (T48)**: pivot from "expand deterministic validator surface" to "stabilize end-to-end completion with current guards". New deterministic guards only when **recurring + deterministic + low FP + blocks real user trust**; otherwise findings stay report/annotation-only. Phase 4.6 → paused/deferred (Phase 4.6 calibration итог: N=1 Точка Банк + partial N=2 МТС Банк дали по одному T41 candidate _разных классов_ — METHODOLOGY и NUMERIC unit-mix; recurring pattern не выявлен; OZON degenerated, исключён из выборки); Phase 5 PR-2 `m1_json_patch` → deferred until first observed T20-safe case; Stage 8b stays annotation-only by default; next priority = e2e pipeline completion. См. секцию «Robust completion mode / roadmap reset». Rev. 5.4 — Phase 4.6 calibration N=1 (Точка Банк): T41 distribution не достиг T42 порога, METHODOLOGY candidate подтверждён, requested +2 prod Stage 5 runs; side-finding (footnote numbering gap) закрыт T47 как opt-in регекс в `validate_citation_artifact`, активен только в Stage 8b pre/post. Rev. 5.3 — calibration notes после 3 prod-прогонов Phase 4.1.5 (OZON / МТС Банк / Точка Банк): M1 exact-only зафиксирован как design choice, Phase 4.5 откладывается с переформулировкой scope, Phase 4.6 gated by Stage 5 calib runs, Phase 5 — annotation/markdown-note-first. См. секцию «Phase 4 prod calibration findings (rev. 5.3)».)
 **Контекст:** анализ артефакта `Runs/Точка Банк/Org Structure (Hypothesis) Точка Банк.md` выявил 8 классов внутренних нестыковок (двоение юр. лиц, сумма долей >100%, double-counting кругов, приписывание акционеру полномочий регулятора и пр.). Cессия Codex параллельно обнаружила тот же класс ошибки в Stage 6 (falsifier про отзыв лицензии «Т-Технологиями»). Текущий пайплайн содержит preflight self-check внутри `prompts/stage_6_strategy_generation.md` (это не отдельный LLM-критик, а silent-аудит внутри того же generation call — фактически реализация M3 в одной стадии), но ни структурного промежуточного представления, ни независимого ревью нет.
@@ -351,6 +353,12 @@ references на новый PIPELINE_OUTPUTS.md и канонические revie
 
 - **D1** — m1_validator findings → structural locator for Stage 8b patcher.
   Deferred maintenance (см. T49 секцию).
+- **T1 (Stage 4 profile validator/prompt)** — open. Validator hard-codes English
+  H3 headings; ru-corpus profiles may fail due to translated headings or
+  conversational prefixes. Saved drafts not persisted as diagnostics (unlike
+  Stage 5/6). Не чинить вслепую; если повторится — сначала добавить
+  `_processing/stage_4_*_initial_draft.md` diagnostic dumps, потом
+  смотреть на содержимое.
 - **Mystery `Strategy UserGate.md` investigation** — low priority.
   Possible explanations: legacy file pre-(Hypothesis)-rename, user copy
   following old README, manual rename. Pipeline такой файл не создаёт
@@ -359,6 +367,139 @@ references на новый PIPELINE_OUTPUTS.md и канонические revie
   сессии при желании.
 - **F2-followups (deferred):** runtime enforcement правил output contract'а
   (см. F2 «Что НЕ сделано»).
+
+---
+
+## T51 — First production run (Точка Банк) and F3 recurring defect (2026-05-12)
+
+**Context:** First **normal-use** pipeline run after T48/F1/F2 stabilization.
+Точка Банк — цифровой банк МСБ, third domain (банковский) after retail (X5)
+and cybersecurity (UserGate).
+
+### Verdict — T48 PASS, with two issues surfaced
+
+**Issue 1 (T2 — Stage 4 optional failure):** Original run was invoked
+with `--enable-stage-4`. Stage 4 profile validator (hard-coded English
+H3 headings) rejected all 3 generated profiles → orchestrator
+`sys.exit(1)` → entire pipeline aborted before Stage 5. **Direct
+violation of T48 robust-completion** — optional stage failure should
+not lose the operator the final Strategy artifact.
+
+**Fix (commit `27d9683`):** orchestrator's Stage 4 hard-abort replaced
+with a `logger.warning(...)`; Stage 4 not marked complete (next run can
+retry profiles). Regression test mocks Stages 4-7 on orchestrator
+module, runs `main()` with `from_stage=4` and Stage 4 returning None,
+asserts Stage 5/6/7 still run and Stage 4 stays out of completed_stages.
+
+**Unblock run** (`--from-stage 5 --skip-research`, without
+`--enable-stage-4`): pipeline ran cleanly, 0 findings of any severity
+across Stage 3 (M1 + cleanroom), Stage 5 M5-light regex, Stage 6
+cleanroom. First time across N=1 (X5) / N=2 (UserGate) / N=3 (Точка)
+where Stage 5 AND Stage 6 completed without citation-repair retry.
+
+**Issue 2 (F3 — LLM conversational wrappers):** Reading canonical
+Strategy + Facts and Figures artifacts head/tail revealed that
+**Claude emits conversational preamble/postscript narration around the
+markdown body** which is currently saved verbatim to canonical
+artifacts:
+
+| Run | Leading wrapper | Trailing wrapper |
+|---|---|---|
+| X5 Strategy | «Генерирую полный стратегический документ ... Пишу полный стратегический документ ...» | _clean_ |
+| X5 Facts | «I'll read all 23 source files...» + outer ```` ```markdown ``` ```` fence | stranded `` ``` `` closing fence |
+| UserGate Strategy | «I'll read all the source files in parallel ... I've now read all 13 source files. Let me verify ...» | _clean_ |
+| UserGate Facts | preamble (not analyzed in detail) | _clean_ (per quick scan) |
+| Точка Strategy | «Читаю все исходные файлы ... Напишу файл напрямую. Для записи файла требуется ваше разрешение. Вот полный стратегический документ — пожалуйста, одобрите запись или я выведу его в чат:» | «Документ готов. Одобрите запись файла в `Runs/Точка Банк/...`, и он будет сохранён. Структура: ...» |
+| Точка Facts | «Читаю все исходные файлы параллельно. Все файлы прочитаны. Составляю итоговый документ ...» | _clean_ |
+
+**N=3 incidence: 100% on leading, ~33% on trailing, ~17% on outer
+markdown fence. Passes T48 4 criteria** (recurring + deterministic
++ low FP + blocks user trust):
+- **Recurring:** 6/6 canonical artifacts across 3 runs had leading
+  conversational wrapper.
+- **Deterministic:** structural — everything before first `# ` H1 (or
+  inside outer ```` ``` ```` fence) is junk preamble; trailing
+  paragraphs containing self-referential file-write narration
+  («одобрите запись» / «approve writing») are conversational closers.
+- **Low FP:** narrow keyword set targets specifically the LLM
+  self-narration about saving the file — not legitimate business
+  vocabulary like «разрешение регулятора» or «одобрение акционеров»
+  (tested explicitly).
+- **Blocks trust:** Точка trailing literally asks the operator for
+  permission to save the file — visible AI artifact in a canonical
+  deliverable.
+
+### F3 — Strip LLM conversational wrappers (done, 2026-05-12)
+
+**Approach (per user direction):** **output post-processing** (artifact
+hygiene, like F1/F2), NOT a new M5-light regex rule, NOT a new Sanity
+Report finding class.
+
+**Implementation:**
+- New helper `strip_llm_conversational_wrappers(text)` in
+  [core_support.py](../core_support.py). Four sub-passes (applied in order):
+  1. `_llm_wrapper_strip_leading_preamble` — discard everything before
+     the first `# ` H1 line or opening ```` ```markdown ``` ```` fence.
+  2. `_llm_wrapper_unwrap_outer_fence` — if the document is wrapped in
+     ```` ```markdown ... ``` ```` fences (opening at line 1,
+     closing at last line), unwrap.
+  3. `_llm_wrapper_strip_trailing` — walk from end, strip trailing
+     HR separators, stranded closing fences, and paragraphs that
+     contain narrow file-write keywords («одобрите запись»,
+     «approve writing», `save the file`, etc.) AND no markdown
+     structure. Italic single-line closing notes are preserved
+     (treated as structural).
+  4. `_llm_wrapper_strip_orphan_opening_fence` — if step 3 stripped a
+     stranded closing fence and left the document opening with an
+     orphan ```` ```markdown ``` ```` opener (no other fence anywhere
+     after it), drop the orphan opener too. Conservative: if any later
+     line starts with ```` ``` ````, the opener is preserved to avoid
+     destroying legitimate inner code blocks.
+- Wired into Stage 5 ([stages.py:3094](../stages.py)) and Stage 6
+  ([stages.py:3162](../stages.py)) immediately after citation
+  validation, before disclaimer prepending. Stage 3 (Org Structure,
+  no observed wrappers) and Stage 4 (out of scope) untouched.
+- **Safe-by-default:** if no H1 / fence opener is found, input
+  returned unchanged (won't destroy malformed-but-valid markdown).
+
+**Tests (10 new in `tests/test_coverage_expansion.py`):**
+- `test_strip_wrappers_ru_leading_preamble_with_permission_request`
+- `test_strip_wrappers_en_leading_preamble_with_here_is_the_document`
+- `test_strip_wrappers_outer_markdown_code_fence`
+- `test_strip_wrappers_clean_document_unchanged`
+- `test_strip_wrappers_trailing_permission_note_removed`
+- `test_strip_wrappers_preserves_legitimate_business_use_of_keywords`
+  (false-positive guardrail: «разрешение регулятора»,
+  «одобрения акционерами» must NOT be stripped)
+- `test_strip_wrappers_outer_fence_plus_trailing_permission_note`
+  (edge case: outer fence + trailing note → both stripped including
+  orphan opening fence)
+- `test_strip_wrappers_preserves_inner_code_block_when_outer_unbalanced`
+  (conservative guardrail: inner ```` ```python ```` block must be
+  preserved even if outer fence looks unbalanced after trailing strip)
+- `test_strip_wrappers_stranded_closing_fence_only`
+- `test_strip_wrappers_empty_and_no_h1_safe`
+
+pytest **323 passed** (was 313 baseline + 10 F3 tests).
+
+**One-off cleanup of all 6 saved canonical artifacts:**
+applied helper in-place; pre-F3 versions saved as `.pre_f3` backups
+next to each cleaned file. Removed total: ~3,300 chars of
+conversational noise across X5/UserGate/Точка Strategy + Facts
+files. Verified heads/tails post-cleanup — all artifacts now start
+directly with `# ...` H1 (after disclaimer) and end with the last
+legitimate content / italic closing note.
+
+### Status of recurring observations after T51
+
+- **F3 conversational wrappers — fixed.** Recurring pattern resolved
+  at source (Stage 5/6 post-processing) and retroactively in saved
+  artifacts. Not a new rule-pack class; doesn't expand guard surface.
+- **Citation-repair retry behaviour** — operational reliability
+  metric only. N=3 sample shows variance (X5: Stage 5 retry once;
+  UserGate: Stage 5+6 retries; Точка: 0 retries). Не actionable.
+- **T2 Stage 4 hard-abort** — fixed. Not a new guard, just a contract
+  correction (optional stage must not abort core pipeline).
 
 ---
 

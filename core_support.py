@@ -349,6 +349,153 @@ def validate_markdown_artifact(text: str, min_chars: int = 200) -> bool:
     return bool(text and len(text.strip()) >= min_chars)
 
 
+# ── LLM artifact body sanitization ─────────────────────────────────────────────
+# Claude's Stage 5/6 outputs occasionally include conversational wrappers around
+# the actual markdown document: preamble like "I'll read all files..." before
+# the first H1, outer ```markdown ... ``` fences, and trailing permission-asking
+# paragraphs like "Approve writing the file?". `strip_llm_conversational_wrappers`
+# removes these so canonical artifacts contain only the document itself.
+
+_CONVERSATIONAL_KEYWORDS_LOWER: tuple[str, ...] = (
+    # Narrow, self-referential file-write narration. These are extremely unlikely
+    # to occur in legitimate strategy/facts content.
+    "одобрите запись",
+    "одобрите сохранение",
+    "approve writing",
+    "approve the write",
+    "approve saving",
+    "permission to write",
+    "permission to save",
+    "save the file",
+    "write the file",
+    "выведу его в чат",
+    "вывести в чат",
+    "output to chat",
+)
+
+_MARKDOWN_STRUCTURE_PREFIXES: tuple[str, ...] = (
+    "#", "|", "[^", ">", "```", "* ", "- ", "+ ",
+)
+_NUMBERED_LIST_RE = re.compile(r"^\d+\.\s")
+# Italic-wrapped single-line closure (legitimate document footer).
+_ITALIC_LINE_RE = re.compile(r"^[_*][^_*].*[^_*\s][_*]$")
+
+
+def _llm_wrapper_is_structural_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if any(stripped.startswith(p) for p in _MARKDOWN_STRUCTURE_PREFIXES):
+        return True
+    if _NUMBERED_LIST_RE.match(stripped):
+        return True
+    if _ITALIC_LINE_RE.match(stripped):
+        return True
+    return False
+
+
+def _llm_wrapper_strip_leading_preamble(text: str) -> str:
+    """Discard lines before the first H1 or opening code fence."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("# ") or stripped.startswith("```"):
+            return "\n".join(lines[i:])
+    return text  # No anchor found — leave the input alone for safety.
+
+
+def _llm_wrapper_unwrap_outer_fence(text: str) -> str:
+    """If the whole document is wrapped in ```markdown / ``` fences, unwrap it."""
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return text
+    lines = stripped.split("\n")
+    if lines[0].strip() not in ("```markdown", "```"):
+        return text
+    if lines[-1].strip() != "```":
+        return text
+    return "\n".join(lines[1:-1])
+
+
+def _llm_wrapper_strip_trailing(text: str) -> str:
+    """Strip trailing conversational paragraphs, HR separators, stranded fences."""
+    lines = text.rstrip("\n").split("\n")
+    while lines:
+        while lines and lines[-1].strip() == "":
+            lines.pop()
+        if not lines:
+            break
+        last_stripped = lines[-1].strip()
+        if last_stripped in ("```", "```markdown"):
+            lines.pop()
+            continue
+        if last_stripped in ("---", "***", "___"):
+            lines.pop()
+            continue
+        end = len(lines)
+        start = end
+        while start > 0 and lines[start - 1].strip() != "":
+            start -= 1
+        para_lines = lines[start:end]
+        if any(_llm_wrapper_is_structural_line(ln) for ln in para_lines):
+            break
+        para_text = " ".join(ln.strip() for ln in para_lines).lower()
+        if not any(kw in para_text for kw in _CONVERSATIONAL_KEYWORDS_LOWER):
+            break
+        del lines[start:end]
+    return "\n".join(lines)
+
+
+def _llm_wrapper_strip_orphan_opening_fence(text: str) -> str:
+    """Drop a leading ``` fence opener with no matching closer.
+
+    The trailing pass may strip a stranded closing fence; if the document
+    still opens with the outer wrapping fence and no other fence follows,
+    the opener is now orphaned and must be removed so the body isn't left
+    visually half-wrapped. Conservative: if ANY later line starts with ```,
+    leave the opener alone to avoid destroying legitimate inner code blocks.
+    """
+    lines = text.lstrip("\n").split("\n")
+    if not lines or lines[0].strip() not in ("```markdown", "```"):
+        return text
+    for ln in lines[1:]:
+        if ln.strip().startswith("```"):
+            return text  # Some fence follows — preserve to avoid data loss.
+    rest = lines[1:]
+    while rest and rest[0].strip() == "":
+        rest.pop(0)
+    return "\n".join(rest)
+
+
+def strip_llm_conversational_wrappers(text: str) -> str:
+    """Remove LLM conversational preamble/postscript from a markdown artifact.
+
+    Handles three observed defects in Stage 5 (Facts and Figures) and Stage 6
+    (Strategy) outputs:
+
+    - Leading prose before the first ``# `` H1 heading or opening
+      ``` ```markdown ``` ``` fence (e.g. "I'll read all files...").
+    - Outer ``` ```markdown ... ``` ``` fences wrapping the whole document.
+    - Trailing conversational paragraphs containing self-referential file-write
+      narration ("Approve writing the file?" / "Одобрите запись"),
+      trailing HR separators, and stranded closing code fences.
+
+    Safe-by-default: if no H1 / fence opener is found, the input is returned
+    unchanged so a structurally valid markdown is never silently destroyed.
+    """
+    if not text:
+        return text
+    cleaned = _llm_wrapper_strip_leading_preamble(text)
+    cleaned = _llm_wrapper_unwrap_outer_fence(cleaned)
+    # After unwrapping, prose may still sit between the inner fence and the H1.
+    cleaned = _llm_wrapper_strip_leading_preamble(cleaned)
+    cleaned = _llm_wrapper_strip_trailing(cleaned)
+    # Trailing strip may leave an orphan opening fence at the top (closing
+    # fence removed as part of conversational trailer) — clean that up.
+    cleaned = _llm_wrapper_strip_orphan_opening_fence(cleaned)
+    return cleaned.rstrip("\n") + "\n"
+
+
 def normalize_page_range(page_range: str, total_pages: int) -> str | None:
     """Validate and normalize a 1-based PDF page range string."""
     page_range = (page_range or "").strip()
